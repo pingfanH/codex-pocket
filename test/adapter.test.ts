@@ -245,3 +245,28 @@ test('systemError permits an explicit new turn but preserves pending and active-
   assert.equal((await adapter.send('thread-2', 'uncertain', 'recover-unknown')).state, 'outcome-unknown');
   await assert.rejects(adapter.send('thread-2', 'do not retry', 'recover-again'), { code: 'busy' });
 });
+
+test('a partially streamed desktop reply survives browser reattach and converges to one stored item', async t => {
+  const { mock, adapter } = await setup(t);
+  const threadId = 'thread-1', turnId = 'desktop-turn', itemId = 'desktop-reply';
+  const release = await adapter.acquire(threadId);
+  const notify = async (method: string, params: object) => {
+    const received = once(adapter, 'event');
+    mock.notice({ method, params: { threadId, turnId, ...params } });
+    await received;
+  };
+  await notify('item/started', { item: { type: 'agentMessage', id: itemId, text: '' } });
+  await notify('item/agentMessage/delta', { itemId, delta: 'One' });
+  release();
+  await notify('item/agentMessage/delta', { itemId, delta: ' two' });
+  const releaseAgain = await adapter.acquire(threadId);
+  const stored = (text: string) => ({ turnId, item: { type: 'agentMessage', id: itemId, text } });
+  assert.deepEqual((await adapter.history(threadId)).data.at(-1), stored('One two'));
+  mock.entries([stored('One')]);
+  assert.deepEqual((await adapter.history(threadId)).data, [stored('One two')]);
+  assert.deepEqual((await adapter.history(threadId, 'older')).data.map(entry => entry.item.id), ['old']);
+  mock.entries([stored('One two three')]);
+  await notify('item/completed', { item: stored('One two three').item });
+  assert.deepEqual((await adapter.history(threadId)).data, [stored('One two three')]);
+  releaseAgain();
+});

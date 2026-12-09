@@ -11,6 +11,19 @@ Pocket runs on your development computer and connects to the existing Codex CLI
 shared daemon. It reuses that daemon's login without reading or copying OAuth
 credentials, starting another app-server, or requiring an API key.
 
+On Android, the paired Lunel client can open **Terminal**, **File Explorer**, and
+**Git** from its sidebar. They use the selected Codex conversation's working
+directory. File Explorer and Git use the repository root when that directory
+belongs to a Git working tree. The terminal starts in the conversation directory.
+Set `POCKET_WORKSPACE_ROOT` for the fallback directory when no conversation has
+been selected. The backend uses `git` and `rg` from PATH for workspace operations
+(`POCKET_RG_BIN` can select a different ripgrep executable). Set `POCKET_PTY_BIN`
+to the path of the Lunel PTY helper to enable interactive terminals.
+
+The workspace routes use the Android pairing and run under the Pocket service
+account. Pair only devices you trust to operate the host. Shell sessions belong
+to the pairing that created them and end when it is revoked.
+
 Features include paired private access, loaded and saved CLI conversation browsing,
 streaming replies, Markdown, screenshot attachments, active-turn follow-ups, and a
 custom iPhone Home Screen icon. Phone messaging, screenshot input, and active async
@@ -44,6 +57,39 @@ socket explicitly using `CODEX_DAEMON_SOCKET`; no fallback host/socket is used.
 validation rejects other names. `npm run dev` runs the TypeScript source directly.
 These commands do not start or repair a Codex daemon or change machine settings.
 
+### Computer controls
+
+Pocket settings includes **Computer** controls for the host running the backend:
+display brightness, output volume, speaker and microphone mute, power mode, and
+turning off the display. The same controls are under **Settings → Computer
+Control** in the paired Lunel Android client. They use the existing Pocket cookie
+or Android device token; no second pairing code or embedded Human Use server is
+needed.
+
+The controls read and write the host where Pocket runs. Linux requires the
+desktop user's session, not only a login shell: PipeWire (`wpctl`) for default
+audio, power-profiles-daemon (`powerprofilesctl`) for power modes, a kernel
+backlight or `brightnessctl` for built-in screens, `ddcutil` plus I2C access for
+external DDC/CI screens, and Niri for turning off the display. On NixOS, enable
+`hardware.i2c.enable` and add `ddcutil`, `brightnessctl` and `power-profiles-daemon`
+to the user or system PATH. Check each device using `ddcutil detect`,
+`ddcutil --display 1 getvcp 10`, and `wpctl status`. If multiple external displays
+are present, set `CONTROL_DDC_DISPLAY` to the intended `ddcutil` display number
+before install; the persistent user service records it. Unsupported settings
+stay visible with the reason returned by the host. Pocket's browser and Android
+clients can run on Linux, macOS or Windows, while Linux is currently the host
+implementation for these controls.
+
+On Android, open **Lunel Connect** to scan a Pocket pairing QR code. In a
+paired Pocket browser, open **Settings → Pair Lunel Android** and select the
+address your phone can reach. On the host, `pocket-pair` (also `pocketpair` on
+installed releases) displays a QR code in an interactive terminal and prints
+the one-time code for manual pairing. Pass `--address http://192.168.1.10:9444`
+to choose another Android endpoint, or `--qr` to request terminal QR output
+when stdout is redirected. Set `POCKET_MOBILE_ORIGINS` to the comma-separated
+Android API origins when starting or installing Pocket. The first address is
+the terminal default.
+
 The Loaded view lists threads with a title or message preview, omitting blank
 session shells left by cancelled CLI startup/resume. It sorts and displays the
 daemon's conversation recency (falling back to update time if unavailable), attaches with no policy/model/instruction
@@ -60,6 +106,15 @@ IndexedDB on this device and restored after refresh or reopening. Confirmed send
 clear only their captured images; removal and unpairing also delete saved images.
 If browser storage is unavailable or full, Pocket reports that attachments will
 last only while the app stays open. Sensitive API responses use no-store.
+
+Use **Model**, **Reasoning**, and **Permissions** above the composer to set
+options for the next turn. The model selector uses the connected daemon’s
+catalog. Choose a model to see its supported reasoning levels. New chat
+accepts the same options for its first message. Follow-ups to an active turn
+keep that turn’s settings. Codex keeps applied settings on the conversation.
+**Current permissions** keeps the current policy. To lower permissions after
+using **Full access**, select **Read only** or **Workspace write** and send
+the next turn.
 
 Switch to **All** to browse older saved conversations. Search matches saved titles;
 **Load more** fetches another 50 summaries, up to 1,000 in the browser. This view
@@ -289,6 +344,16 @@ The editable source is `src/web/app-icon.svg`; the PNG is
 and replace the base64 value in the `apple-touch-icon` link in
 `src/web/index.html`, then rebuild. Keep the embedded bytes and PNG in sync.
 
+## Reply notifications
+
+Open Pocket settings to enable **Reply sound** or **System notifications** on
+this device. System notifications cover replies in chats opened after enabling
+the feature. Their sound follows the OS notification settings. On iPhone and
+iPad, open Pocket as a Home Screen web app before enabling system notifications.
+If the server needs an HTTP proxy to reach browser push services, put its proxy
+URL in `notification-proxy` in Pocket's access state directory and restart
+Pocket.
+
 ## Limitations
 
 - The experimental shared-daemon protocol was exercised with daemon 0.163.0 and
@@ -300,7 +365,7 @@ and replace the base64 value in the `apple-touch-icon` link in
 - Submission deduplication is in memory and expires after one hour or restart.
   Review the CLI before resending an uncertain instruction.
 - Text drafts use localStorage; unsent screenshot drafts use IndexedDB on this device. Browser data clearing also removes drafts.
-  Offline sends, push notifications, and durable server submission history are not implemented.
+  Offline sends and durable server submission history are not implemented.
 - Native iPhone selection handles may be absent when selecting message text.
   Use the **Copy message** button below a bubble to copy the whole message;
   the cause has not been isolated.
@@ -309,3 +374,15 @@ and replace the base64 value in the `apple-touch-icon` link in
 
 See [implementation evidence](docs/IMPLEMENTATION.md), [spec](SPEC.md),
 [maintainer handoff](HANDOFF.md), and [original feasibility evidence](docs/POC-EVIDENCE.md).
+
+
+### Lunel Android
+
+The native client uses `/api/mobile/*` through the existing Pocket daemon adapter.
+Generate a one-time code with `pocket-pair`. Android receives a revocable device
+token and does not use the browser cookie. Revoking all pairings also revokes
+native devices.
+
+For private HTTP access, bind the reverse proxy to a LAN or Tailscale address
+and forward only `/api/mobile/*` to Pocket, using its configured upstream Host
+header. The browser frontend and browser API continue on the HTTPS origin.

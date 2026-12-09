@@ -12,7 +12,8 @@ const configDir = join(home, '.config/codex-pocket');
 const configFile = join(configDir, 'install.json');
 const unit = join(home, '.config/systemd/user/codex-pocket.service');
 const action = process.argv[2] ?? 'update';
-const npm = join(dirname(process.execPath), 'npm');
+const bundledNpm = join(dirname(process.execPath), 'npm');
+const npm = existsSync(bundledNpm) ? bundledNpm : 'npm';
 const run = (command, args, options = {}) => {
   const result = spawnSync(command, args, { stdio: 'inherit', ...options });
   if (result.error || result.status !== 0) throw new Error(`${command} ${args.join(' ')} failed (${result.status ?? result.error?.message})`);
@@ -38,7 +39,7 @@ function save(config) { writeFileSync(configFile, JSON.stringify(config, null, 2
 function quote(value) { return '"' + value.replaceAll('\\', '\\\\').replaceAll('"', '\\"').replaceAll('%', '%%') + '"'; }
 function writeService(config) {
   mkdirSync(dirname(unit), { recursive: true });
-  writeFileSync(unit, `[Unit]\nDescription=Codex Pocket private web companion\nStartLimitIntervalSec=60\nStartLimitBurst=10\n\n[Service]\nType=simple\nWorkingDirectory=%h/.local/share/codex-pocket/current\nExecStart=${quote(config.node)} ${quote(join(base, 'current/dist/src/server/main.js'))}\nEnvironment=${quote(`PUBLIC_ORIGIN=${config.origin}`)}\nEnvironment=${quote(`CODEX_DAEMON_SOCKET=${config.socket}`)}\nEnvironment=${quote(`PORT=${config.port}`)}\nEnvironment=${quote(`POCKET_STATE_DIR=${config.state}`)}\nEnvironment=${quote(`POCKET_ATTACHMENTS_DIR=${config.attachments}`)}\nRestart=on-failure\nRestartSec=3\nTimeoutStopSec=20\nUMask=0077\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n`, { mode: 0o600 });
+  writeFileSync(unit, `[Unit]\nDescription=Codex Pocket private web companion\nStartLimitIntervalSec=60\nStartLimitBurst=10\n\n[Service]\nType=simple\nWorkingDirectory=%h/.local/share/codex-pocket/current\nExecStart=${quote(config.node)} ${quote(join(base, 'current/dist/src/server/main.js'))}\nEnvironment=${quote(`PUBLIC_ORIGIN=${config.origin}`)}\nEnvironment=${quote(`CODEX_DAEMON_SOCKET=${config.socket}`)}\nEnvironment=${quote(`PORT=${config.port}`)}\nEnvironment=${quote(`POCKET_STATE_DIR=${config.state}`)}\nEnvironment=${quote(`POCKET_ATTACHMENTS_DIR=${config.attachments}`)}\nEnvironment=${quote(`POCKET_MOBILE_ORIGINS=${config.mobileOrigins ?? ''}`)}\nEnvironment=${quote(`CONTROL_DDC_DISPLAY=${config.controlDisplay ?? '1'}`)}\nRestart=on-failure\nRestartSec=3\nTimeoutStopSec=20\nUMask=0077\nNoNewPrivileges=true\n\n[Install]\nWantedBy=default.target\n`, { mode: 0o600 });
   run('systemd-analyze', ['--user', 'verify', unit]);
   systemctl('daemon-reload');
 }
@@ -62,7 +63,9 @@ function installCommands(config, release) {
   for (const [name, command] of [['pocket-update', 'update'], ['pocket-rollback', 'rollback']]) {
     writeFileSync(join(bin, name), `#!/bin/sh\nexec ${shellQuote(config.node)} ${shellQuote(join(base, 'manage.mjs'))} ${command} "$@"\n`, { mode: 0o755 });
   }
-  writeFileSync(join(bin, 'pocket-pair'), `#!/bin/sh\nexport POCKET_STATE_DIR=${shellQuote(config.state)}\nexec ${shellQuote(config.node)} ${shellQuote(join(base, 'current/dist/src/server/pair.js'))} "$@"\n`, { mode: 0o755 });
+  for (const name of ['pocket-pair', 'pocketpair']) {
+    writeFileSync(join(bin, name), `#!/bin/sh\nexport POCKET_STATE_DIR=${shellQuote(config.state)}\nexport POCKET_MOBILE_ORIGINS=${shellQuote(config.mobileOrigins ?? '')}\nexec ${shellQuote(config.node)} ${shellQuote(join(base, 'current/dist/src/server/pair.js'))} "$@"\n`, { mode: 0o755 });
+  }
 }
 async function switchRelease(config, candidate) {
   const previous = target('current');
@@ -105,7 +108,7 @@ try {
       if (!socket || !isAbsolute(socket) || !statSync(realpathSync(socket)).isSocket()) throw new Error('Explicitly select an existing daemon socket');
       if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Invalid PORT');
       if (existsSync(unit)) throw new Error('A codex-pocket.service unit already exists; refusing to overwrite it');
-      config = { source, origin, socket, port, node: process.execPath, state: join(base, 'data/access'), attachments: join(source, '.local/attachments') };
+      config = { source, origin, socket, port, mobileOrigins: process.env.POCKET_MOBILE_ORIGINS, controlDisplay: process.env.CONTROL_DDC_DISPLAY ?? '1', node: process.execPath, state: join(base, 'data/access'), attachments: join(source, '.local/attachments') };
     }
     const revision = spawnSync('git', ['rev-parse', '--short', 'HEAD'], { cwd: source, encoding: 'utf8' }).stdout?.trim() || 'local';
     const id = `${new Date().toISOString().replaceAll(/[:.]/g, '-')}-${revision}`;

@@ -13,6 +13,9 @@ async function setup(page: Page, browse = true) {
   await page.getByLabel('Pairing code').fill(code);
   await page.getByRole('button', { name: 'Pair this device', exact: true }).click();
   await expect(page.getByRole('button', { name: /Loaded chat/ })).toBeVisible();
+  if (browse && (page.viewportSize()?.width ?? 0) <= 800) {
+    await page.getByRole('button', { name: 'Search workspace', exact: true }).click();
+  }
 }
 
 test('All paginates, appends without duplicate IDs, and searching resets the cursor', async ({ page }) => {
@@ -82,7 +85,7 @@ test('capability absence hides history UI, while chat drafts stay with their thr
   await expect(page.getByRole('button', { name: 'All', exact: true })).toBeHidden();
   await page.getByRole('button', { name: 'Loaded chat' }).click();
   await page.getByLabel('Message', { exact: true }).fill('draft for loaded');
-  await page.getByRole('button', { name: '← Conversations', exact: true }).click();
+  await page.getByRole('button', { name: 'Conversations', exact: true }).click();
   await page.getByRole('button', { name: 'Loaded chat' }).click();
   await expect(page.getByLabel('Message', { exact: true })).toHaveValue('draft for loaded');
 });

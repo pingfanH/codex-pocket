@@ -52,12 +52,35 @@ disconnect does not stop work or prevent the desktop's next message.
 
 - Browsing/restoring archived sessions.
 - Answering blocking approval/question server requests from the browser.
-- Queue management and interrupt/cancel controls. Active-turn follow-ups and
+- Queue management. Active-turn follow-ups and
   async question replies are supported as specified below.
 - General file uploads, editing files, diff editors, terminal emulation, audio.
 - Multi-user auth, multiple hosts, public hosting, cloud task environments.
 - OpenClaw integration, sidebar/session adoption, plugins, app-store packaging.
-- Push notifications, offline sends, and background sync.
+- Offline sends and offline transcript sync.
+
+### Reply notifications
+
+Each paired device can opt into sound while Pocket is in the foreground, or
+Web Push for conversations opened on that device. Push payloads contain a
+generic completion message and IDs for deduplication. Delivery requires an
+active pairing and a supported browser push subscription.
+
+### Host computer controls (user-requested follow-on)
+
+Expose the host computer's display brightness, output volume, speaker and
+microphone mute, power mode, and display power-off in both Pocket Settings and
+the paired Lunel Android Settings screen. These controls use the existing Pocket
+authentication and ownership checks; Android writes must work through its
+POST-based request transport as well as the browser PATCH transport. The backend
+reuses the selected default audio devices and display, validates every value,
+serializes writes per setting, and returns the device reading. Unsupported
+hardware or desktop services produce an explicit unavailable reason. The feature
+does not install a second always-on HTTP server. Linux uses PipeWire
+(`wpctl`), power-profiles-daemon (`powerprofilesctl`), kernel backlight or
+`brightnessctl`, `ddcutil` for external DDC/CI displays, and Niri for display
+power-off. Other operating systems can start Pocket, but these Linux host
+controls remain unavailable until an equivalent implementation is provided.
 
 ### Persistent installation (user-requested follow-on)
 
@@ -94,8 +117,9 @@ with that exact precondition. A stale/finished turn rejects and preserves the
 draft; never silently start a new turn or retry. Idle messages still use turn/start.
 Multiple accepted same-turn submissions are allowed; writes remain serialized and
 sending/unknown submissions block further writes until reconciled. Approval and
-blocking question server requests remain CLI-only. No interrupt or automatic
-approval is introduced. The existing single-device assumption remains.
+blocking question server requests remain CLI-only. The Stop button captures the
+displayed turn ID. The server checks it against the running turn and supplies
+both thread and turn ID to turn/interrupt. A stop keeps the draft and history.
 
 ### Screenshot attachments (user-requested follow-on)
 
@@ -132,7 +156,10 @@ child directory under an explicitly selected existing parent. Suggest recent
 working directories without recursively browsing the filesystem. Require an
 initial exact-text message. Create directories without overwriting existing
 paths or initializing Git. Leave model, instructions, sandbox and approval
-settings to the daemon's normal configuration for that directory.
+settings to the daemon's normal configuration for that directory unless the
+user explicitly selects turn options. Model, effort and permission overrides are
+validated and applied through `turn/start`. Opening history and steering an
+active turn preserve its settings.
 
 Capture a client request ID before submission and retain a bounded server ledger
 so duplicate requests cannot create multiple conversations. Persist pending
@@ -154,7 +181,11 @@ computer; never start or repair it implicitly.
 
 ### Conversation screen
 
-- Compact header: conversation title, project, connection/activity state, Back.
+- Compact header with conversation title, project, and connection/activity state.
+  Desktop keeps conversations in a sidebar. On narrow screens, the workspace
+  opens on four recent chats and expandable project folders. A search button
+  opens workspace filters. The conversation drawer shifts the main pane aside
+  and provides search, new chat, and settings.
 - Human/assistant messages are distinct; preserve code formatting and allow copy.
 - Small tool/activity rows can expand to details. History is untrusted content:
   sanitize Markdown, disable raw HTML, and never auto-execute embedded content.
@@ -242,15 +273,17 @@ poc/             validated research client; reference, not production module
 | --- | --- |
 | `GET /api/session`, `POST /api/pair`, `POST /api/logout` | Pairing and revocable device session |
 | `GET /api/status` | Health, daemon connectivity/version/capability limitations |
+| `GET /api/models` | Authenticated model catalog and supported reasoning levels |
 | `GET /api/threads` | Loaded thread summaries only |
 | `GET /api/new-session/options` | Recent existing directories and default parent for New chat |
 | `POST /api/new-session` | Explicit directory, optional new child name, first text and client request ID |
 | `GET /api/new-session/:id` | Check a retained creation outcome without creating or resending |
 | `GET /api/saved-threads?search=...&cursor=...` | Bounded saved non-archived summaries; never activates |
 | `POST /api/threads/:id/open` | Explicit ID-only historical activation; empty JSON body |
+| `POST /api/threads/:id/interrupt` | Stop the displayed active turn by its exact ID |
 | `GET /api/threads/:id/history?cursor=...` | Bounded normalized transcript page |
 | `GET /api/threads/:id/events` | Authenticated SSE stream with app event sequence |
-| `POST /api/threads/:id/messages` | Exact text + clientSubmissionId; returns accepted turn ID or explicit error |
+| `POST /api/threads/:id/messages` | Exact text, clientSubmissionId and optional next-turn settings; returns accepted turn ID or explicit error |
 | `GET /api/submissions` | Restore retained pending submission IDs after reload |
 | `GET /api/submissions/:id` | Reconcile known submission outcome after browser disconnect |
 
@@ -274,7 +307,7 @@ only explicit open may validate and resume a saved, unloaded ID.
   at a time. Reject active sends without a matching turn target and surface daemon rejections;
   a CLI turn starting after the check can still receive the web input.
 - Only explicit active-turn follow-ups/question replies may steer work; do not
-  queue unrelated input or interrupt active work. The accepted
+  queue unrelated input. Only the explicit Stop action can interrupt a turn. The accepted
   single-device assumption above replaces a strict atomic no-steering guarantee.
 - `clientSubmissionId` deduplicates retries inside this server's retained
   submission ledger. It does not imply daemon-level idempotency. Bound retention.

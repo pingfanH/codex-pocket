@@ -7,7 +7,7 @@ import { createApp } from '../src/server/app.js';
 const mock = await mockDaemon(); const adapter = new DaemonAdapter(new Transport(mock.socket, 250)); await adapter.transport.connect();
 let access = new AccessControl(`${mock.directory}/access`);
 let code = access.pairingCode();
-const app = createApp(adapter, 44318, { access: { authenticate: (...args: Parameters<AccessControl['authenticate']>) => access.authenticate(...args), pair: (...args: Parameters<AccessControl['pair']>) => access.pair(...args), logout: (...args: Parameters<AccessControl['logout']>) => access.logout(...args), isValid: (id: string | undefined) => access.isValid(id) } as AccessControl, attachments: new AttachmentStore(`${mock.directory}/attachments`), webRoot: new URL('../dist/src/web/', import.meta.url) });
+const app = createApp(adapter, 44318, { access: { authenticate: (...args: Parameters<AccessControl['authenticate']>) => access.authenticate(...args), pair: (...args: Parameters<AccessControl['pair']>) => access.pair(...args), logout: (...args: Parameters<AccessControl['logout']>) => access.logout(...args), isValid: (id: string | undefined) => access.isValid(id), issueMobilePairing: () => access.issueMobilePairing(), pairDevice: (code: unknown) => access.pairDevice(code) } as AccessControl, attachments: new AttachmentStore(`${mock.directory}/attachments`), mobileOrigins: ['http://127.0.0.1:44318', 'http://100.64.1.2:9444'], webRoot: new URL('../dist/src/web/', import.meta.url) });
 // Separate test-only control port, never included in production server.
 import { createServer } from 'node:http';
 const control = createServer((req, res) => {

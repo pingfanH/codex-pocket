@@ -34,6 +34,8 @@ test('new-session endpoints require pairing and CSRF and reject traversal or con
   assert.equal((await post(body, withoutCookie)).status, 401);
   assert.equal((await fetch(app.origin + '/api/new-session/options')).status, 401);
   assert.equal((await post(body, { ...headers, Origin: 'https://evil.example' })).status, 403);
+  assert.equal((await post({ ...body, text: '' })).status, 400);
+  assert.equal((await post({ ...body, options: { sandboxPolicy: {} } })).status, 400);
   for (const name of ['..', '../escape', 'a/b', 'a\\b', '.', ' ', 'a\nname']) {
     assert.equal((await post({ ...body, clientRequestId: randomUUID(), newDirectoryName: name })).status, 400);
   }
@@ -93,6 +95,24 @@ test('new session starts with cwd only, sends exact first text, and deduplicates
   const status = await fetch(app.origin + `/api/new-session/${id}`, { headers: { Cookie: headers.Cookie } });
   assert.equal(status.status, 200);
   assert.equal((await status.json() as any).id, id);
+});
+
+test('first message applies selected model and permission defaults, and validates before creating a thread', async t => {
+  const { mock, app, headers } = await setup(t);
+  const start = (options: object) => fetch(app.origin + '/api/new-session', {
+    method: 'POST', headers,
+    body: JSON.stringify({ clientRequestId: randomUUID(), directory: mock.directory, text: 'first', options }),
+  });
+  const invalid = await (await start({ model: 'missing' })).json() as { state: string };
+  assert.equal(invalid.state, 'failed');
+  assert.equal(mock.calls.some(call => call.method === 'thread/start'), false);
+  const created = await (await start({ model: 'mock-deep', permission: 'read-only' })).json() as { state: string };
+  assert.equal(created.state, 'created');
+  const { params } = mock.calls.find(call => call.method === 'turn/start');
+  assert.equal(params.model, 'mock-deep');
+  assert.equal(params.effort, 'medium');
+  assert.deepEqual(params.sandboxPolicy, { type: 'readOnly' });
+  assert.equal(params.approvalPolicy, 'never');
 });
 
 test('creation failure is retained and never overwrites an existing child', async t => {

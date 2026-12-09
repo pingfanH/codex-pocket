@@ -7,13 +7,19 @@ import { Transport } from './transport.js';
 import { PocketError, type Thread, type Page, type Notice, type Submission, type SavedPage, type QuestionTarget, type Entry } from './types.js';
 
 export const sendLimitation = 'Use one device at a time. Use Send for idle messages or follow-ups to the displayed active turn.';
+import { modelOption, parseTurnOptions, turnOverrides, type ModelOption, type TurnOptions } from './turn-options.js';
+
 /** Shared loaded-thread reader; HTTP and browser independent. */
 export class DaemonAdapter extends EventEmitter {
   private attached = new Map<string, Promise<void>>();
   private creatingThreads = 0;
+  private modelCache?: { expiresAt: number; models: ModelOption[] };
+  private modelRequest?: Promise<ModelOption[]>;
   private leases = new Map<string, number>();
   private blocked = new Map<string, Set<string | number>>();
   private sequence = 0;
+  // Only the currently streaming assistant item. The daemon owns completed history.
+  private streamingReplies = new Map<string, Entry>();
   private questionClaims = new Map<string, string>();
   private questionKey(id: string, target: QuestionTarget) { return JSON.stringify([id, target.turnId, target.itemId]); }
   private pendingQuestion(id: string, entries: Entry[]): QuestionTarget | null {
@@ -28,16 +34,22 @@ export class DaemonAdapter extends EventEmitter {
   }
   private submissions = new Map<string, { record: Submission; hash: string; createdAt: number }>();
   private sending = new Set<string>();
+  private interrupts = new Map<string, Promise<unknown>>();
   private terminal = new Map<string, string>();
   private reconciling = new Map<string, Promise<Submission>>();
   constructor(readonly transport: Transport) {
     super();
     transport.on('state', () => {
-      if (transport.state !== 'connected') { this.attached.clear(); this.blocked.clear(); }
+      if (transport.state !== 'connected') {
+        this.attached.clear(); this.blocked.clear(); this.streamingReplies.clear();
+        this.modelCache = undefined;
+        this.modelRequest = undefined;
+      }
       this.emit('state');
     });
     transport.on('notice', (notice: Notice) => {
       const id = notice.params.threadId;
+      if (this.attached.has(id)) this.trackStreamingReply(notice);
       if (notice.requestId !== undefined && id) {
         const requests = this.blocked.get(id) ?? new Set(); requests.add(notice.requestId); this.blocked.set(id, requests);
       }
@@ -50,6 +62,20 @@ export class DaemonAdapter extends EventEmitter {
       }
       this.emit('event', { sequence: ++this.sequence, ...notice });
     });
+  }
+  private trackStreamingReply({ method, params }: Notice) {
+    const { threadId, turnId, item, delta } = params;
+    const current = this.streamingReplies.get(threadId);
+    if (method === 'item/started' && item?.type === 'agentMessage' && typeof item.text === 'string') {
+      this.streamingReplies.set(threadId, { turnId, item: { id: item.id, type: item.type, text: item.text } });
+    } else if (current && method === 'item/agentMessage/delta' && current.turnId === turnId && current.item.id === params.itemId && typeof delta === 'string') {
+      const text = current.item.text ?? '';
+      if (text.length + delta.length <= 1024 * 1024) current.item.text = text + delta;
+      else this.streamingReplies.delete(threadId);
+    } else if (current && ((method === 'item/completed' && current.turnId === turnId && current.item.id === item?.id)
+        || (method === 'turn/completed' && current.turnId === params.turn?.id))) {
+      this.streamingReplies.delete(threadId);
+    }
   }
   status() { return { connection: this.transport.state, version: this.transport.version, canSend: this.transport.state === 'connected', canBrowseHistory: true, limitation: sendLimitation, history: 'thread/items/list, 50 items per page' }; }
   async loadedIds(): Promise<string[]> {
@@ -69,7 +95,19 @@ export class DaemonAdapter extends EventEmitter {
   private validCursor(cursor: unknown) { return cursor === undefined || cursor === null || (typeof cursor === 'string' && cursor.length <= 4096); }
   private sanitize(thread: any, id?: string): Thread {
     if (!thread || typeof thread !== 'object' || !this.validId(thread.id) || (id !== undefined && thread.id !== id) || typeof thread.cwd !== 'string' || !thread.status || typeof thread.status !== 'object' || typeof thread.status.type !== 'string') throw new PocketError('incompatible', 'Thread metadata unsupported');
-    return { id: thread.id, name: typeof thread.name === 'string' ? thread.name : thread.name === null ? null : undefined, cwd: thread.cwd, preview: typeof thread.preview === 'string' ? thread.preview.slice(0, 120) : undefined, status: thread.status, updatedAt: typeof thread.updatedAt === 'number' ? thread.updatedAt : undefined, recencyAt: typeof thread.recencyAt === 'number' ? thread.recencyAt : thread.recencyAt === null ? null : undefined };
+    const model = typeof thread.model === 'string' && /^[\w./:+-]{1,128}$/.test(thread.model) ? thread.model : undefined;
+    const reasoningEffort = typeof thread.reasoningEffort === 'string' && /^[a-z][a-z_-]{0,31}$/.test(thread.reasoningEffort) ? thread.reasoningEffort : undefined;
+    return {
+      id: thread.id,
+      name: typeof thread.name === 'string' || thread.name === null ? thread.name : undefined,
+      cwd: thread.cwd,
+      preview: typeof thread.preview === 'string' ? thread.preview.slice(0, 120) : undefined,
+      model,
+      reasoningEffort,
+      status: thread.status,
+      updatedAt: typeof thread.updatedAt === 'number' ? thread.updatedAt : undefined,
+      recencyAt: typeof thread.recencyAt === 'number' || thread.recencyAt === null ? thread.recencyAt : undefined,
+    };
   }
   private async readMetadata(id: string): Promise<Thread> {
     const { thread } = await this.transport.request('thread/read', { threadId: id, includeTurns: false });
@@ -140,7 +178,13 @@ export class DaemonAdapter extends EventEmitter {
   private async attachShared(id: string, resume = false) {
     if (!this.attached.has(id)) {
       if (this.attached.size >= 32) throw new PocketError('capacity', 'Subscription limit reached; restart this local app to release owned subscriptions');
-      const promise = this.transport.request('thread/resume', { threadId: id, excludeTurns: true }, resume).then(() => {});
+      const promise = this.transport.request('thread/resume', { threadId: id, excludeTurns: true }, resume).then(() => {}).catch(async error => {
+        // A loaded draft can survive a Pocket restart in the daemon, but has
+        // no rollout to resume yet. Retry the subscription after its first turn.
+        if (resume || !(error instanceof PocketError) || error.code !== 'rpc' ||
+            error.message !== `no rollout found for thread id ${id}` || !(await this.hasNoMaterializedTurns(id))) throw error;
+        if (this.attached.get(id) === promise) this.attached.delete(id);
+      });
       this.attached.set(id, promise);
       promise.catch(() => { if (this.attached.get(id) === promise) this.attached.delete(id); });
     }
@@ -153,6 +197,121 @@ export class DaemonAdapter extends EventEmitter {
     // this avoids a second thread/resume for the daemon-owned subscription.
     if (this.attached.has(id)) { await this.attached.get(id); return; }
     await this.attachShared(id);
+  }
+
+  async models(): Promise<ModelOption[]> {
+    if (this.modelCache && this.modelCache.expiresAt > Date.now()) return this.modelCache.models;
+    if (this.modelRequest) return this.modelRequest;
+    const request = this.readModels().then(models => {
+      if (this.modelRequest === request) this.modelCache = { expiresAt: Date.now() + 60_000, models };
+      return models;
+    }).finally(() => {
+      if (this.modelRequest === request) this.modelRequest = undefined;
+    });
+    this.modelRequest = request;
+    return request;
+  }
+
+  private async readModels(): Promise<ModelOption[]> {
+    const models = new Map<string, ModelOption>();
+    const visited = new Set<string>();
+    let cursor: string | null = null;
+    do {
+      const result: { data?: unknown; nextCursor?: unknown } = await this.transport.request('model/list', {
+        cursor, limit: 50, includeHidden: false,
+      });
+      if (!Array.isArray(result?.data)) throw new PocketError('incompatible', 'The Codex daemon did not return a model catalog');
+      for (const row of result.data) {
+        const model = modelOption(row);
+        if (model) models.set(model.id, model);
+      }
+      cursor = typeof result.nextCursor === 'string' && result.nextCursor ? result.nextCursor : null;
+      if (cursor) {
+        if (visited.has(cursor) || visited.size >= 19) throw new PocketError('incompatible', 'Invalid model catalog pagination');
+        visited.add(cursor);
+      }
+    } while (cursor);
+    return [...models.values()];
+  }
+
+  async workingDirectory(id: string) {
+    await this.assertLoaded(id);
+    return (await this.readMetadata(id)).cwd;
+  }
+
+  async skills(id?: string) {
+    const cwd = id ? (await this.read(id)).cwd : (await this.newSessionOptions()).defaultParent;
+    const { data } = await this.transport.request('skills/list', { cwds: [cwd] });
+    if (!Array.isArray(data)) throw new PocketError('incompatible', 'Codex skill listing unavailable');
+    const skills: { name: string; path: string; label: string; description: string }[] = [];
+    for (const scope of data) {
+      if (!Array.isArray(scope?.skills)) continue;
+      for (const skill of scope.skills) {
+        if (skill?.enabled !== true || typeof skill.name !== 'string' ||
+          typeof skill.path !== 'string' || !skill.path.startsWith('/')) continue;
+        skills.push({
+          name: skill.name, path: skill.path,
+          label: typeof skill.interface?.displayName === 'string' ? skill.interface.displayName : skill.name,
+          description: String(skill.interface?.shortDescription ?? skill.shortDescription ?? skill.description ?? '').slice(0, 400),
+        });
+      }
+    }
+    return skills;
+  }
+
+  async command(id: string, input: unknown) {
+    if (!input || typeof input !== 'object' || Array.isArray(input)) throw new PocketError('input', 'Invalid Codex command');
+    const { command, argument = '' } = input as Record<string, unknown>;
+    if (typeof argument !== 'string' || Buffer.byteLength(argument) > 16 * 1024) throw new PocketError('input', 'Command argument is too long');
+    const value = argument.trim();
+    await this.assertLoaded(id);
+    const threadId = id;
+    switch (command) {
+      case 'goal': {
+        if (!value || value === 'edit') return this.transport.request('thread/goal/get', { threadId });
+        if (value === 'clear') return this.transport.request('thread/goal/clear', { threadId, origin: 'user' }, true);
+        const status = value === 'pause' ? 'paused' : 'active';
+        const objective = ['pause', 'resume'].includes(value) ? undefined : value;
+        await this.attach(id);
+        return this.transport.request('thread/goal/set', { threadId, origin: 'user', status, ...(objective && { objective }) }, true);
+      }
+      case 'compact':
+        if (value) throw new PocketError('input', '/compact takes no argument');
+        await this.attach(id);
+        return this.transport.request('thread/compact/start', { threadId }, true);
+      case 'review': {
+        await this.attach(id);
+        const target = value ? { type: 'custom', instructions: value } : { type: 'uncommittedChanges' };
+        return this.transport.request('review/start', { threadId, target }, true);
+      }
+      case 'fork': {
+        if (value) throw new PocketError('input', '/fork takes no argument');
+        if (this.attached.size + this.creatingThreads >= 32) throw new PocketError('capacity', 'Subscription limit reached');
+        this.creatingThreads++;
+        try {
+          const { thread } = await this.transport.request('thread/fork', { threadId, excludeTurns: true }, true);
+          const forked = this.sanitize(thread);
+          this.attached.set(forked.id, Promise.resolve());
+          return { thread: forked };
+        } finally { this.creatingThreads--; }
+      }
+      default: throw new PocketError('input', 'Unknown Codex command');
+    }
+  }
+
+  private async skillInputs(threadId: string, selections: { name: string; path: string }[]) {
+    if (!selections.length) return [];
+    const available = await this.skills(threadId);
+    return selections.map(({ name, path }) => {
+      if (!available.some(skill => skill.name === name && skill.path === path)) {
+        throw new PocketError('input', 'Selected skill is no longer enabled in this workspace');
+      }
+      return { type: 'skill', name, path };
+    });
+  }
+
+  async resolveTurnOptions(options: TurnOptions | undefined, threadModel?: string) {
+    return options ? turnOverrides(options, options.model || options.mode ? await this.models() : [], threadModel) : {};
   }
 
   async newSessionOptions(): Promise<{ directories: string[]; defaultParent: string }> {
@@ -175,7 +334,7 @@ export class DaemonAdapter extends EventEmitter {
     return { directories, defaultParent };
   }
 
-  async createSession(cwd: string, text: string, clientSubmissionId: string): Promise<{ thread: Thread; submission: Submission }> {
+  async startSession(cwd: string): Promise<Thread> {
     if (this.attached.size + this.creatingThreads >= 32) throw new PocketError('capacity', 'Subscription limit reached; restart this local app to release owned subscriptions');
     this.creatingThreads++;
     let thread: Thread;
@@ -191,8 +350,13 @@ export class DaemonAdapter extends EventEmitter {
       // first message persists. Keep its known identity if that message fails.
       this.attached.set(thread.id, Promise.resolve());
     } finally { this.creatingThreads--; }
+    return thread;
+  }
+
+  async createSession(cwd: string, text: string, clientSubmissionId: string, options?: TurnOptions): Promise<{ thread: Thread; submission: Submission }> {
+    const thread = await this.startSession(cwd);
     try {
-      const submission = await this.send(thread.id, text, clientSubmissionId);
+      const submission = await this.send(thread.id, text, clientSubmissionId, [], undefined, undefined, options);
       return { thread, submission };
     } catch (error) {
       // The thread identity is authoritative even when local preflight rejects
@@ -206,12 +370,40 @@ export class DaemonAdapter extends EventEmitter {
     return () => { if (!released) { released = true; const count = (this.leases.get(id) ?? 1) - 1; count ? this.leases.set(id, count) : this.leases.delete(id); } };
     // Retain bounded daemon subscriptions until app shutdown. Never unsubscribe/unload on browser leave.
   }
+  private async hasNoMaterializedTurns(id: string): Promise<boolean> {
+    try {
+      const turns = await this.transport.request<{ data: unknown[] }>('thread/turns/list', {
+        threadId: id, limit: 1, sortDirection: 'desc', itemsView: 'notLoaded',
+      });
+      return Array.isArray(turns.data) && turns.data.length === 0;
+    } catch (error) {
+      if (error instanceof PocketError && error.code === 'rpc' &&
+          error.message === `thread ${id} is not materialized yet; thread/turns/list is unavailable before first user message`) return true;
+      throw error;
+    }
+  }
+
+  private async itemHistoryPage(id: string, cursor?: string): Promise<Page> {
+    try {
+      return await this.transport.request<Page>('thread/items/list', {
+        threadId: id, cursor: cursor ?? null, limit: 50, sortDirection: 'desc',
+      });
+    } catch (error) {
+      if (cursor || !(error instanceof PocketError) || error.code !== 'rpc' ||
+          error.message !== 'thread/items/list is not supported yet') throw error;
+
+      // Distinguish a fresh draft from a store that can't read existing history.
+      if (await this.hasNoMaterializedTurns(id)) return { data: [], nextCursor: null };
+      throw error;
+    }
+  }
+
   async history(id: string, cursor?: string): Promise<Page & { thread: Thread; sequence: number; blocked: boolean; question: QuestionTarget | null }> {
     await this.attach(id);
-    const page = await this.transport.request<Page>('thread/items/list', { threadId: id, cursor: cursor ?? null, limit: 50, sortDirection: 'desc' });
+    const page = await this.itemHistoryPage(id, cursor);
     if (!Array.isArray(page.data) || page.data.length > 50 || page.data.some(e => !e.turnId || !e.item?.id)) throw new PocketError('incompatible', 'Bounded item history unsupported by this daemon');
     // Keep sequence conservative: SSE hydration buffers are reconciled by item IDs.
-    const recent: Page = cursor ? await this.transport.request('thread/items/list', { threadId: id, cursor: null, limit: 50, sortDirection: 'desc' }) : page;
+    const recent = cursor ? await this.itemHistoryPage(id) : page;
     const data = [...page.data].reverse().map(entry => {
       if (entry.item.type !== 'imageGeneration') return entry;
       // Keep the activity/status, but don't transfer the tool's embedded image
@@ -219,7 +411,16 @@ export class DaemonAdapter extends EventEmitter {
       const { result: _result, ...summary } = entry.item as Entry['item'] & { result?: unknown };
       return { ...entry, item: summary };
     });
-    return { data, nextCursor: page.nextCursor, thread: await this.read(id), sequence: this.sequence, blocked: !!this.blocked.get(id)?.size, question: this.pendingQuestion(id, recent.data) };
+    const thread = await this.read(id);
+    const live = cursor ? undefined : this.streamingReplies.get(id);
+    if (live?.item.text) {
+      const index = data.findIndex(entry => entry.turnId === live.turnId && entry.item.id === live.item.id);
+      if (index === -1) data.push({ ...live, item: { ...live.item } });
+      else if (live.item.text.startsWith(data[index].item.text ?? '')) {
+        data[index] = { ...data[index], item: { ...data[index].item, text: live.item.text } };
+      }
+    }
+    return { data, nextCursor: page.nextCursor, thread, sequence: this.sequence, blocked: !!this.blocked.get(id)?.size, question: this.pendingQuestion(id, recent.data) };
   }
   private finish(record: Submission, status: string) {
     record.state = status === 'completed' ? 'completed' : 'failed';
@@ -229,13 +430,28 @@ export class DaemonAdapter extends EventEmitter {
     for (const [id, entry] of this.submissions) if (entry.record.state !== 'sending' && Date.now() - entry.createdAt > 3_600_000) this.submissions.delete(id);
     for (const [key, id] of this.questionClaims) if (!this.submissions.has(id)) this.questionClaims.delete(key);
   }
-  async send(id: string, text: string, clientSubmissionId: string, images: string[] = [], question?: QuestionTarget, expectedTurnId?: string): Promise<Submission> {
+  async interrupt(id: string, turnId: string): Promise<void> {
+    if (!this.validId(turnId)) throw new PocketError('input', 'A turn ID is required to stop a response');
+    const thread = await this.read(id);
+    if (thread.status.type !== 'active' || thread.latestTurn?.status !== 'inProgress' || thread.latestTurn.id !== turnId) {
+      throw new PocketError('conflict', 'This turn has already ended or changed.');
+    }
+    const key = `${id}/${turnId}`;
+    const pending = this.interrupts.get(key);
+    if (pending) { await pending; return; }
+    const request = this.transport.request('turn/interrupt', { threadId: id, turnId }, true);
+    this.interrupts.set(key, request);
+    try { await request; } finally { this.interrupts.delete(key); }
+  }
+  async send(id: string, text: string, clientSubmissionId: string, images: string[] = [], question?: QuestionTarget, expectedTurnId?: string, rawOptions?: TurnOptions, skills: { name: string; path: string }[] = []): Promise<Submission> {
     if (typeof text !== 'string' || (!text.trim() && !images.length) || images.length > 4 || images.some(path => typeof path !== 'string' || !path.startsWith('/')) || Buffer.byteLength(text) > 64 * 1024 || typeof clientSubmissionId !== 'string' || !/^[a-zA-Z0-9_-]{1,128}$/.test(clientSubmissionId)) throw new PocketError('input', 'Invalid message or submission ID');
     if (question !== undefined && (!question || !this.validId(question.itemId) || !this.validId(question.turnId))) throw new PocketError('input', 'Invalid question target');
     if (expectedTurnId !== undefined && (!this.validId(expectedTurnId) || (question && question.turnId !== expectedTurnId))) throw new PocketError('input', 'Invalid active turn target');
+    const options = parseTurnOptions(rawOptions);
     const targetTurnId = expectedTurnId ?? question?.turnId;
+    if (targetTurnId && options) throw new PocketError('input', 'Model, reasoning and permissions can only be changed when starting the next turn');
     this.prune();
-    const hash = createHash('sha256').update(JSON.stringify([id, text, images, question ?? null, expectedTurnId ?? null])).digest('hex');
+    const hash = createHash('sha256').update(JSON.stringify([id, text, images, question ?? null, expectedTurnId ?? null, options ?? null, skills])).digest('hex');
     const existing = this.submissions.get(clientSubmissionId);
     if (existing) {
       if (existing.hash !== hash) throw new PocketError('conflict', 'Submission ID already belongs to a different message');
@@ -250,6 +466,7 @@ export class DaemonAdapter extends EventEmitter {
     try {
       await this.attach(id);
       const thread = await this.read(id);
+      const [overrides, selectedSkills] = await Promise.all([this.resolveTurnOptions(options, thread.model), this.skillInputs(id, skills)]);
       if (this.blocked.get(id)?.size) throw new PocketError('busy', 'Conversation needs action in Codex CLI');
       if (question) {
         const page: Page = await this.transport.request('thread/items/list', { threadId: id, cursor: null, limit: 50, sortDirection: 'desc' });
@@ -263,12 +480,13 @@ export class DaemonAdapter extends EventEmitter {
       // User-approved single-device assumption: this is an observation, not an atomic CLI lock.
       dispatched = true;
       const result = await this.transport.request(steering ? 'turn/steer' : 'turn/start', {
-        threadId: id, clientUserMessageId: clientSubmissionId, ...(steering ? { expectedTurnId: targetTurnId } : {}),
-        input: [...(text.length ? [{ type: 'text', text, text_elements: [] }] : []), ...images.map(path => ({ type: 'localImage', path }))],
+        threadId: id, clientUserMessageId: clientSubmissionId, ...(steering ? { expectedTurnId: targetTurnId } : overrides),
+        input: [...(text.length ? [{ type: 'text', text, text_elements: [] }] : []), ...images.map(path => ({ type: 'localImage', path })), ...selectedSkills],
       }, true);
       const acceptedTurnId = steering ? result.turnId : result.turn?.id;
       if (typeof acceptedTurnId !== 'string' || (steering && acceptedTurnId !== targetTurnId)) throw new PocketError('outcome-unknown', 'Daemon response lacks a turn ID; check status before sending again');
       record.turnId = acceptedTurnId; record.state = 'accepted'; record.message = 'Accepted';
+      if (!this.attached.has(id)) void this.attach(id).catch(() => { /* The next history request retries after persistence. */ });
       const terminal = this.terminal.get(`${id}/${record.turnId}`);
       if (terminal) this.finish(record, terminal);
     } catch (error) {

@@ -14,7 +14,7 @@ test('390px local picker, safe transcript, paging, drafts, live output and recon
   await expect(page.getByText('Earlier history', { exact: true })).toBeVisible();
   await request.get('http://127.0.0.1:44319/change'); await expect(page.getByText('Live desktop update')).toBeVisible();
   await expect(page.getByText('Hello from the desktop')).toHaveCount(0);
-  await page.getByRole('button', { name: '← Conversations' }).click();
+  await page.getByRole('button', { name: 'Conversations' }).click();
   await page.getByRole('button', { name: /Scratch conversation/ }).click();
   await expect(page.getByLabel('Message', { exact: true })).toHaveValue('  draft\n unchanged  ');
   await expect(page.locator('#transcript .agentMessage')).toHaveCount(1);
@@ -38,7 +38,7 @@ test('390px local picker, safe transcript, paging, drafts, live output and recon
   const target = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/messages'));
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   expect((await target).url()).toContain('/thread-1/messages');
-  await page.getByRole('button', { name: '← Conversations' }).click();
+  await page.getByRole('button', { name: 'Conversations' }).click();
   await page.getByRole('button', { name: /Other conversation/ }).click();
   await page.getByLabel('Message', { exact: true }).fill('second thread draft');
   release();
@@ -47,6 +47,64 @@ test('390px local picker, safe transcript, paging, drafts, live output and recon
   expect(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth)).toBe(true);
 });
 
+
+test('turn controls use the model catalog and send the selected settings', async ({ page, request }) => {
+  await page.goto('/');
+  const code = await (await request.get('http://127.0.0.1:44319/code')).text();
+  await page.getByLabel('Pairing code').fill(code);
+  await page.getByRole('button', { name: 'Pair this device', exact: true }).click();
+  await page.getByRole('button', { name: /Scratch conversation/ }).click();
+  const composer = page.locator('#conversation-options');
+  const model = composer.getByRole('combobox', { name: 'Model', exact: true });
+  const reasoning = composer.getByRole('combobox', { name: 'Reasoning', exact: true });
+  await expect(model.locator('option[value="mock-deep"]')).toHaveCount(1);
+  await model.selectOption('mock-deep');
+  await reasoning.selectOption('high');
+  await model.selectOption('mock-fast');
+  await expect(reasoning).toHaveValue('');
+  await expect(reasoning.locator('option[value="high"]')).toHaveCount(0);
+  await model.selectOption('mock-deep');
+  await reasoning.selectOption('high');
+  page.once('dialog', dialog => dialog.dismiss());
+  const permission = composer.getByRole('combobox', { name: 'Permissions', exact: true });
+  await permission.selectOption('full-access');
+  await expect(permission).toHaveValue('');
+  await permission.selectOption('workspace-write');
+  await page.getByLabel('Message', { exact: true }).fill('use preferences');
+  const outgoing = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/messages'));
+  await page.getByRole('button', { name: 'Send', exact: true }).click();
+  expect((await outgoing).postDataJSON().options).toEqual({ model: 'mock-deep', effort: 'high', permission: 'workspace-write' });
+  await expect(page.locator('#submission-status')).toHaveAttribute('data-state', 'completed');
+});
+
+test('paired web settings offer a one-time Android QR code for the chosen network', async ({ page, request }) => {
+  await page.goto('/');
+  const code = await (await request.get('http://127.0.0.1:44319/code')).text();
+  await page.getByLabel('Pairing code').fill(code);
+  await page.getByRole('button', { name: 'Pair this device', exact: true }).click();
+  await expect(page.getByRole('button', { name: /Scratch conversation/ })).toBeVisible();
+  await page.getByRole('button', { name: 'Conversations', exact: true }).click();
+  await page.getByLabel('Settings', { exact: true }).click();
+  await page.getByRole('button', { name: 'Pair Lunel Android' }).click();
+  const dialog = page.getByRole('dialog', { name: 'Pair Lunel Android' });
+  const qr = dialog.getByRole('img', { name: /Lunel Connect pairing QR/ });
+  await expect(qr).toHaveAttribute('src', /^data:image\/png;base64,/);
+  const address = dialog.getByRole('combobox', { name: 'Server address' });
+  await expect(address).toHaveValue('http://127.0.0.1:44318');
+  const initial = await dialog.locator('code').textContent();
+  await address.selectOption('http://100.64.1.2:9444');
+  await expect(dialog.locator('code')).toHaveText(/^(?:[a-f0-9]{4}-){5}[a-f0-9]{4}$/);
+  const next = await dialog.locator('code').textContent();
+  expect(next).not.toBe(initial);
+  const useCode = () => request.post('http://127.0.0.1:44318/api/mobile/pair', {
+    headers: { 'X-Pocket-Client': 'lunel-android', 'Content-Type': 'application/json' }, data: { code: next },
+  });
+  expect((await useCode()).status()).toBe(200);
+  expect((await useCode()).status()).toBe(401);
+  await dialog.getByRole('button', { name: 'Close Android pairing' }).click();
+  await expect(dialog).toBeHidden();
+  await expect(page.locator('#android-pairing-qr')).not.toHaveAttribute('src', /./);
+});
 
 test('unknown send survives reload, foreground return and offline reconnect without POST retry; unpair clears content', async ({ page, request }) => {
   await page.goto('/');
@@ -86,7 +144,7 @@ test('unknown send survives reload, foreground return and offline reconnect with
   await page.getByRole('button', { name: 'Check send status', exact: true }).click();
   const after = await (await request.get('http://127.0.0.1:44319/counts')).json();
   expect(after.sends).toBe(before.sends + 1);
-  await page.getByRole('button', { name: '← Conversations' }).click();
+  await page.getByRole('button', { name: 'Conversations' }).click();
   await page.getByLabel('Settings', { exact: true }).click();
   await page.getByRole('button', { name: 'Unpair this device', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Pair this device', exact: true })).toBeVisible();
@@ -208,7 +266,7 @@ test('closing and reopening the app preserves text and uncertain-send protection
     await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeDisabled();
     await expect(page.locator('#check-submission')).toBeVisible();
     expect(sends).toBe(1);
-    await page.getByRole('button', { name: '← Conversations' }).click();
+    await page.getByRole('button', { name: 'Conversations' }).click();
     await page.getByLabel('Settings', { exact: true }).click();
     await page.getByRole('button', { name: 'Unpair this device', exact: true }).click();
     await expect(page.getByRole('button', { name: 'Pair this device', exact: true })).toBeVisible();
@@ -238,4 +296,39 @@ test('opening generated-image history keeps the daemon connected and sends no em
     await expect(page.locator('#transcript')).toContainText('Generated image history loaded');
     await expect(page.locator('#error')).toBeEmpty();
   } finally { await request.get('http://127.0.0.1:44319/change'); }
+});
+
+test('a visible phone catches up after a missed desktop notice and a failed foreground reconnect', async ({ page, request }) => {
+  let message = 'Before the desktop update';
+  let rejectForeground = false;
+  let rejected = false;
+  const thread = { id: 'thread-1', cwd: '/scratch', name: 'Sync check', status: { type: 'idle' } };
+  await page.route('**/api/threads', route => route.fulfill({ json: [thread] }));
+  await page.route('**/api/threads/thread-1/history', route => route.fulfill({
+    json: { thread, data: [{ turnId: 'turn', item: { type: 'agentMessage', id: 'reply', text: message } }], nextCursor: null },
+  }));
+  await page.route('**/api/session', route => {
+    if (rejectForeground) { rejected = true; return route.abort(); }
+    return route.continue();
+  });
+  await page.goto('/');
+  await page.getByLabel('Pairing code').fill(await (await request.get('http://127.0.0.1:44319/code')).text());
+  await page.getByRole('button', { name: 'Pair this device', exact: true }).click();
+  await page.getByRole('button', { name: /Sync check/ }).click();
+  await expect(page.locator('#transcript')).toContainText(message);
+  message = 'Desktop update without an event';
+  await expect(page.locator('#transcript')).toContainText(message, { timeout: 15500 });
+  await page.locator('#draft').fill('keep my draft');
+  rejectForeground = true;
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { configurable: true, value: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+    delete (document as any).hidden;
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expect.poll(() => rejected).toBe(true);
+  message = 'Desktop reply while the phone was offline';
+  rejectForeground = false;
+  await expect(page.locator('#transcript')).toContainText(message, { timeout: 15500 });
+  await expect(page.locator('#draft')).toHaveValue('keep my draft');
 });

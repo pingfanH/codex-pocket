@@ -14,12 +14,19 @@ export async function mockDaemon() {
   let turnMode: 'normal' | 'hold' | 'timeout' | 'disconnect' | 'reject' = 'normal';
   let threadStartMode: 'normal' | 'malformed' | 'reject' | 'timeout' | 'disconnect' = 'normal';
   let resumeMode: 'normal' | 'timeout' | 'disconnect' | 'timeout-accepted' | 'disconnect-accepted' = 'normal';
+  const beforeFirstMessage = new Set<string>();
+  const goals = new Map<string, Record<string, unknown>>();
   let turnCount = 0;
   let sessionCount = 0;
   const metadata = new Map<string, Record<string, unknown>>();
   let savedRecords: any[] = [
     { id: 'thread-1', name: 'Scratch conversation', cwd: '/scratch', preview: 'Hello', updatedAt: 1, recencyAt: 1, status: { type: 'idle' } },
     { id: 'thread-2', name: 'Other conversation', cwd: '/scratch', preview: 'Other', updatedAt: 1, recencyAt: 2, status: { type: 'idle' } },
+  ];
+  const modelRows = [
+    { model: 'mock-fast', displayName: 'Mock Fast', isDefault: true, defaultReasoningEffort: 'low', supportedReasoningEfforts: [{ reasoningEffort: 'low' }] },
+    { model: 'mock-deep', displayName: 'Mock Deep', defaultReasoningEffort: 'medium', supportedReasoningEfforts: [{ reasoningEffort: 'medium' }, { reasoningEffort: 'high' }] },
+    { model: 'mock-hidden', hidden: true, supportedReasoningEfforts: [] },
   ];
   wss.on('connection', ws => ws.on('message', raw => {
     const msg = JSON.parse(raw.toString());
@@ -42,6 +49,36 @@ export async function mockDaemon() {
       ws.send(JSON.stringify({ id: msg.id, result: { thread: threadStartMode === 'malformed' ? { id } : thread } }));
       return;
     }
+    if (beforeFirstMessage.has(msg.params?.threadId)) {
+      const threadId = msg.params.threadId;
+      if (msg.method === 'thread/resume') {
+        ws.send(JSON.stringify({ id: msg.id, error: { code: -32600, message: `no rollout found for thread id ${threadId}` } }));
+        return;
+      }
+      if (msg.method === 'thread/items/list') {
+        ws.send(JSON.stringify({ id: msg.id, error: { code: -32601, message: 'thread/items/list is not supported yet' } }));
+        return;
+      }
+      if (msg.method === 'thread/turns/list') {
+        ws.send(JSON.stringify({ id: msg.id, error: { code: -32600, message: `thread ${threadId} is not materialized yet; thread/turns/list is unavailable before first user message` } }));
+        return;
+      }
+    }
+    if (msg.method.startsWith('thread/goal/')) {
+      const { threadId, objective, status, origin } = msg.params;
+      const prior = goals.get(threadId);
+      let result;
+      if (msg.method === 'thread/goal/get') result = { goal: prior ?? null };
+      else if (origin !== 'user') return ws.send(JSON.stringify({ id: msg.id, error: { message: 'Missing mutation origin' } }));
+      else if (msg.method === 'thread/goal/clear') result = { cleared: goals.delete(threadId) };
+      else {
+        const goal = { ...prior, threadId, objective: objective ?? prior?.objective, status, tokensUsed: 0, tokenBudget: null };
+        goals.set(threadId, goal);
+        result = { goal };
+      }
+      ws.send(JSON.stringify({ id: msg.id, result }));
+      return;
+    }
     if (msg.method === 'turn/steer') {
       if (turnMode === 'reject' || status !== 'active' || msg.params.expectedTurnId !== `sent-${turnCount}`) { ws.send(JSON.stringify({ id: msg.id, error: { code: -32000, message: 'Active turn changed' } })); return; }
       const turnId = msg.params.expectedTurnId;
@@ -52,6 +89,7 @@ export async function mockDaemon() {
     }
     if (msg.method === 'turn/start') {
       if (turnMode === 'reject') { ws.send(JSON.stringify({ id: msg.id, error: { code: -32000, message: 'Competing turn is active' } })); return; }
+      beforeFirstMessage.delete(msg.params.threadId);
       const turnId = `sent-${++turnCount}`; status = 'active';
       entries.push({ turnId, item: { id: `user-${turnId}`, clientId: msg.params.clientUserMessageId, type: 'userMessage', content: msg.params.input } });
       ws.send(JSON.stringify({ method: 'turn/started', params: { threadId: msg.params.threadId, turn: { id: turnId, status: 'inProgress' } } }));
@@ -64,6 +102,14 @@ export async function mockDaemon() {
       return;
     }
     const result = msg.method === 'initialize' ? { userAgent: 'codex/0.163.0' }
+      : msg.method === 'model/list' ? {
+        data: msg.params.cursor === 'models-2' ? modelRows.slice(1) : modelRows.slice(0, 1),
+        nextCursor: msg.params.cursor === 'models-2' ? null : 'models-2',
+      }
+      : msg.method === 'skills/list' ? { data: [{ cwd: msg.params.cwds[0], skills: [
+        { name: 'repo-skill', path: '/scratch/.agents/skills/repo-skill/SKILL.md', enabled: true, description: 'Check the project' },
+        { name: 'disabled-skill', path: '/scratch/.agents/skills/off/SKILL.md', enabled: false },
+      ] }] }
       : msg.method === 'thread/loaded/list' ? { data: loadedIds, nextCursor: null }
       : msg.method === 'thread/list' ? (() => { const term = msg.params.searchTerm?.toLowerCase(); const records = savedRecords.filter(record => !term || String(record.name ?? '').toLowerCase().includes(term)); const start = msg.params.cursor ? Number(msg.params.cursor) : 0; const data = records.slice(start, start + (msg.params.limit ?? 50)); return { data, nextCursor: start + data.length < records.length ? String(start + data.length) : null }; })()
       : msg.method === 'thread/read' ? { thread: { ...(savedRecords.find(record => record.id === msg.params.threadId) ?? { id: msg.params.threadId, name: msg.params.threadId === 'thread-2' ? 'Other conversation' : 'Scratch conversation', cwd: '/scratch', updatedAt: 1, status: { type: status } }), status: { type: status }, ...metadata.get(msg.params.threadId) } }
@@ -75,6 +121,7 @@ export async function mockDaemon() {
   }));
   await new Promise<void>(resolve => http.listen(socket, resolve));
   return { directory: dir, socket, calls, replies, clients: wss.clients,
+    notMaterialized: (id: string) => { beforeFirstMessage.add(id); },
     metadata: (id: string, value: Record<string, unknown>) => { metadata.set(id, value); },
     saved: (records: Record<string, unknown>[]) => { savedRecords = records; },
     loaded: (ids: string[]) => { loadedIds = [...ids]; },

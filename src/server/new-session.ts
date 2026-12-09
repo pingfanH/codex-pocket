@@ -4,12 +4,14 @@ import { constants as fsConstants } from 'node:fs';
 import { join } from 'node:path';
 import { PocketError, type Submission, type Thread } from '../daemon/types.js';
 import { DaemonAdapter } from '../daemon/adapter.js';
+import { parseTurnOptions, type TurnOptions } from '../daemon/turn-options.js';
 
 export interface NewSessionInput {
   clientRequestId: string;
   directory: string;
   newDirectoryName?: string;
   text: string;
+  options?: TurnOptions;
 }
 
 export interface NewSessionRecord {
@@ -43,8 +45,8 @@ export class NewSessionManager {
     return { ...record };
   }
 
-  async create(input: unknown): Promise<NewSessionRecord> {
-    const parsed = this.validateInput(input);
+  async create(input: unknown, allowEmpty = false): Promise<NewSessionRecord> {
+    const parsed = this.validateInput(input, allowEmpty);
     const hash = createHash('sha256').update(JSON.stringify(parsed)).digest('hex');
     const existing = this.records.get(parsed.clientRequestId);
     if (existing) {
@@ -62,10 +64,16 @@ export class NewSessionManager {
   private async perform(input: NewSessionInput, retained: Retained): Promise<NewSessionRecord> {
     let cwd: string | undefined;
     try {
+      await this.adapter.resolveTurnOptions(input.options);
       cwd = await this.resolveDirectory(input);
       retained.record.cwd = cwd;
+      if (!input.text) {
+        const thread = await this.adapter.startSession(cwd);
+        retained.record = { id: input.clientRequestId, state: 'created', cwd, thread };
+        return { ...retained.record };
+      }
       const submissionId = `new-${input.clientRequestId}`;
-      const result = await this.adapter.createSession(cwd, input.text, submissionId);
+      const result = await this.adapter.createSession(cwd, input.text, submissionId, input.options);
       retained.record = { id: input.clientRequestId, state: 'created', cwd, thread: result.thread, submission: result.submission };
     } catch (error) {
       const unknown = error instanceof PocketError && error.code === 'outcome-unknown';
@@ -89,15 +97,17 @@ export class NewSessionManager {
     return { ...retained.record };
   }
 
-  private validateInput(value: unknown): NewSessionInput {
+  private validateInput(value: unknown, allowEmpty: boolean): NewSessionInput {
     if (!value || typeof value !== 'object' || Array.isArray(value)) throw new PocketError('input', 'Invalid new-session request');
     const input = value as Record<string, unknown>;
-    if (Object.keys(input).some(key => !['clientRequestId', 'directory', 'newDirectoryName', 'text'].includes(key))) throw new PocketError('input', 'Unsupported new-session option');
+    if (Object.keys(input).some(key => !['clientRequestId', 'directory', 'newDirectoryName', 'text', 'options'].includes(key))) throw new PocketError('input', 'Unsupported new-session option');
     if (typeof input.clientRequestId !== 'string' || !UUID.test(input.clientRequestId)) throw new PocketError('input', 'clientRequestId must be a UUID');
     if (typeof input.directory !== 'string' || !input.directory.startsWith('/') || /[\x00-\x1f\x7f]/.test(input.directory) || Buffer.byteLength(input.directory) > 4096) throw new PocketError('input', 'Choose an absolute directory path of at most 4096 bytes');
     if (input.newDirectoryName !== undefined && (typeof input.newDirectoryName !== 'string' || !input.newDirectoryName.trim() || !SAFE_CHILD.test(input.newDirectoryName) || Buffer.byteLength(input.newDirectoryName) > 255)) throw new PocketError('input', 'Folder name must be one safe child name of at most 255 bytes');
-    if (typeof input.text !== 'string' || !input.text.trim() || Buffer.byteLength(input.text) > 64 * 1024) throw new PocketError('input', 'Initial message is required and must be at most 64 KiB');
-    return { clientRequestId: input.clientRequestId, directory: input.directory, ...(input.newDirectoryName !== undefined ? { newDirectoryName: input.newDirectoryName } : {}), text: input.text };
+    if (typeof input.text !== 'string' || (!input.text.trim() && !(allowEmpty && input.text === '')) || Buffer.byteLength(input.text) > 64 * 1024) throw new PocketError('input', 'Initial message is required and must be at most 64 KiB');
+    const options = parseTurnOptions(input.options);
+    if (options && !input.text) throw new PocketError('input', 'Turn options require an initial message');
+    return { clientRequestId: input.clientRequestId, directory: input.directory, ...(input.newDirectoryName !== undefined ? { newDirectoryName: input.newDirectoryName } : {}), text: input.text, ...(options && { options }) };
   }
 
   private async resolveDirectory(input: NewSessionInput): Promise<string> {

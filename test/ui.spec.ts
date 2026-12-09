@@ -67,7 +67,7 @@ test('settings reload refreshes the app without unpairing or losing text drafts'
   await page.getByRole('button', { name: /Other conversation/ }).click();
   const text = '  Keep my draft\nexactly 📝  ';
   await page.getByLabel('Message', { exact: true }).fill(text);
-  await page.getByRole('button', { name: '← Conversations' }).click();
+  await page.getByRole('button', { name: 'Conversations' }).click();
   await page.getByLabel('Settings', { exact: true }).click();
   await Promise.all([
     page.waitForEvent('load'),
@@ -132,7 +132,7 @@ test('earlier-history failures wait for explicit retry and late pages cannot ent
   expect(calls).toBe(1);
   await page.getByRole('button', { name: 'Retry earlier messages' }).click();
   await expect.poll(() => Boolean(pending)).toBe(true);
-  await page.getByRole('button', { name: '← Conversations' }).click();
+  await page.getByRole('button', { name: 'Conversations' }).click();
   await page.getByRole('button', { name: /Scratch conversation/ }).click();
   await pending!.fulfill({ json: history(otherScratchThread, [entry(201, { type: 'agentMessage', text: 'Stale earlier page' })]) });
   await expect(page.locator('#transcript')).toContainText('Different conversation');
@@ -269,12 +269,10 @@ test('mobile composer stays in the viewport with a long transcript', async ({ pa
   const backCircle = await page.locator('#back').boundingBox();
   expect(backCircle!.width).toBe(44);
   expect(backCircle!.height).toBe(44);
-  expect(await page.locator('.chat-header').evaluate(header => getComputedStyle(header).position)).toBe('absolute');
   await expect(page.locator('#back')).toHaveText('');
-  await expect(page.locator('#title').locator('..')).toHaveClass('sr-only');
-  expect(await page.locator('#transcript').evaluate(el => getComputedStyle(el).gap)).toBe('6px');
-  expect(await page.locator('#message-scroll').evaluate(el => getComputedStyle(el).paddingBottom)).toBe('8px');
-  expect(await page.locator('.composer').evaluate(el => getComputedStyle(el).paddingTop)).toBe('4px');
+  await expect(page.locator('#title')).toBeVisible();
+  await expect(page.locator('#title')).toHaveText('Scratch conversation');
+  await expect(page.locator('#picker')).toBeHidden();
   const composer = await page.locator('.composer').boundingBox();
   expect(composer).not.toBeNull();
   expect(composer!.y + composer!.height).toBeLessThanOrEqual(844);
@@ -347,10 +345,13 @@ test('desktop keeps the conversation sidebar visible while a chat is open', asyn
   for (const width of [1280, 1024]) {
     await page.setViewportSize({ width, height: 800 });
     const pane = (await page.locator('#conversation').boundingBox())!;
-    const avatar = (await page.locator('#contact-avatar').boundingBox())!;
-    expect(Math.abs(avatar.x + avatar.width / 2 - pane.x - pane.width / 2)).toBeLessThanOrEqual(1);
+    const transcript = (await page.locator('#transcript').boundingBox())!;
+    const composer = (await page.locator('#conversation .input-bar').boundingBox())!;
+    expect(Math.abs(transcript.x + transcript.width / 2 - pane.x - pane.width / 2)).toBeLessThanOrEqual(2);
+    expect(Math.abs(composer.x + composer.width / 2 - pane.x - pane.width / 2)).toBeLessThanOrEqual(2);
+    await expect(page.locator('#title')).toHaveText('Scratch conversation');
   }
-  await page.screenshot({ path: '.local/tablet-avatar-centered.png' });
+  await page.screenshot({ path: '.local/desktop-conversation.png' });
 });
 
 test('paired shell contains no marketing or instructional banner', async ({ page }) => {
@@ -518,6 +519,7 @@ test('reopening follows the bottom after delayed images and layout changes, whil
   await routeHistory(page, id => history(id === 'thread-2' ? otherScratchThread : scratchThread, data, 'older'));
   await page.route(`**${imagePath}`, route => { delayed = route; });
   await pair(page);
+  await page.getByRole('button', { name: 'Search workspace', exact: true }).click();
   await page.locator('#filter').focus();
   expect(await page.locator('#filter').evaluate(input => getComputedStyle(input).outlineStyle)).toBe('none');
   await page.getByRole('button', { name: /Other conversation/ }).click();
@@ -534,7 +536,7 @@ test('reopening follows the bottom after delayed images and layout changes, whil
   await expect.poll(gap).toBeGreaterThan(100);
   await page.unroute(`**${imagePath}`);
   await page.route(`**${imagePath}`, route => route.fulfill({ contentType: 'image/svg+xml', body: '<svg xmlns="http://www.w3.org/2000/svg" width="300" height="320"/>' }));
-  await page.getByRole('button', { name: '← Conversations', exact: true }).click();
+  await page.getByRole('button', { name: 'Conversations', exact: true }).click();
   await page.getByRole('button', { name: /Other conversation/ }).click();
   await expect(page.locator('#transcript')).toContainText('Latest reply');
   await expect.poll(gap).toBeLessThanOrEqual(2);
@@ -545,13 +547,18 @@ test('outside touch dismisses Settings without opening or focusing the control u
   const page = await context.newPage();
   try {
     await routeHistory(page, id => history(id === 'thread-2' ? otherScratchThread : scratchThread, longTranscript(10)));
+    await page.route('**/api/notifications', route => route.fulfill({ json: { enabled: false } }));
     await pair(page);
+    await page.getByRole('button', { name: 'Conversations', exact: true }).tap();
+    await page.getByRole('button', { name: 'Search chats', exact: true }).tap();
+    await page.locator('#filter').blur();
     const settings = page.getByLabel('Settings', { exact: true }), menu = page.locator('#settings');
     await settings.tap(); await expect(menu).toHaveAttribute('open', '');
-    await page.locator('.settings-panel strong').tap(); await expect(menu).toHaveAttribute('open', '');
-    const conversation = page.getByRole('button', { name: /Other conversation/ });
+    await page.locator('#settings-title').tap(); await expect(menu).toHaveAttribute('open', '');
+    const conversation = page.getByRole('button', { name: /Scratch conversation/ });
     const originalBackground = await conversation.evaluate(row => getComputedStyle(row).backgroundColor);
-    await conversation.tap(); await expect(menu).not.toHaveAttribute('open');
+    const rowBox = await conversation.boundingBox();
+    await page.mouse.click(rowBox!.x + 12, rowBox!.y + 12); await expect(menu).not.toHaveAttribute('open');
     await expect(page.locator('#conversation')).toBeHidden();
     await expect(page.locator('#picker')).toBeVisible();
     // Mobile browsers may retain an emulated :hover state after a touch.
@@ -559,14 +566,15 @@ test('outside touch dismisses Settings without opening or focusing the control u
     await expect.poll(() => conversation.evaluate(row => getComputedStyle(row).backgroundColor)).toBe(originalBackground);
     await expect(conversation).not.toBeFocused();
     await expect(conversation).toHaveAttribute('aria-current', 'false');
-    await settings.tap(); await page.locator('#filter').tap({ position: { x: 4, y: 10 } });
+    await settings.tap(); await expect(menu).toHaveAttribute('open', '');
+    await page.mouse.click(rowBox!.x + 12, rowBox!.y + 12);
     await expect(menu).not.toHaveAttribute('open');
-    await expect(page.locator('#filter')).not.toBeFocused();
+    await expect(conversation).not.toBeFocused();
     await conversation.tap(); await expect(page.locator('#conversation')).toBeVisible();
   } finally { await context.close(); }
 });
 
-test('browser back returns to Messages, forward restores a draft, and the app back button adds no extra entry', async ({ page }) => {
+test('browser Back restores the list and the mobile drawer preserves the open chat and draft', async ({ page }) => {
   await routeHistory(page, id => history(id === 'thread-2' ? otherScratchThread : scratchThread, longTranscript(25)));
   await pair(page);
   const originalLength = await page.evaluate(() => history.length);
@@ -582,10 +590,18 @@ test('browser back returns to Messages, forward restores a draft, and the app ba
   await page.goForward();
   await expect(page.locator('#conversation')).toBeVisible();
   await expect(page.locator('#draft')).toHaveValue('  preserve my swipe-back draft\n🙂  ');
-  await page.getByRole('button', { name: '← Conversations', exact: true }).click();
-  await expect(page.locator('#conversation')).toBeHidden();
+  const showConversations = page.getByRole('button', { name: 'Conversations', exact: true });
+  await showConversations.click();
+  await expect(page.locator('#picker')).toBeVisible();
+  await expect(page.locator('#back')).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('#conversation')).toHaveAttribute('inert', '');
+  await page.keyboard.press('Escape');
+  await expect(page.locator('#picker')).toBeHidden();
+  await expect(page.locator('#conversation')).not.toHaveAttribute('inert', '');
+  await expect(page.locator('#draft')).toHaveValue('  preserve my swipe-back draft\n🙂  ');
+  await showConversations.click();
   await page.getByRole('button', { name: /Other conversation/ }).click();
-  await expect(page.locator('#conversation')).toBeVisible();
+  await expect(page.locator('#picker')).toBeHidden();
   expect(await page.evaluate(() => history.length)).toBe(originalLength + 1);
   expect(writes).toEqual([]);
 });
@@ -626,6 +642,7 @@ test('green marks newly completed unseen work, survives reload, and clears only 
   await expect(row).toBeVisible();
   await expect(row.locator('.thread-state')).toHaveCount(0); // Old untouched history is the baseline.
   latest = { id: 'new-work', status: 'inProgress' };
+  await page.getByRole('button', { name: 'Search workspace', exact: true }).click();
   await page.getByRole('button', { name: 'Loaded', exact: true }).click();
   await expect(row.locator('.thread-state')).toHaveAttribute('aria-label', 'Working');
   latest = { id: 'new-work', status: 'completed' };
@@ -635,7 +652,7 @@ test('green marks newly completed unseen work, survives reload, and clears only 
   await page.reload();
   await expect(row.locator('.thread-state.unread')).toBeVisible();
   await row.click(); await expect(page.locator('#transcript')).toContainText('Latest finished work');
-  await page.getByRole('button', { name: '← Conversations', exact: true }).click();
+  await page.getByRole('button', { name: 'Conversations', exact: true }).click();
   await expect(row.locator('.thread-state')).toHaveCount(0);
   await page.reload(); await expect(row).toBeVisible();
   await expect(row.locator('.thread-state')).toHaveCount(0);
@@ -709,7 +726,7 @@ test.describe('touch rotation', () => {
       await expect(draft).toBeFocused();
       await page.keyboard.type('x');
       await draft.blur();
-      expect(await page.locator('#transcript .bubble').last().evaluate(el => getComputedStyle(el).fontSize)).toBe(width === 390 ? '16px' : '15px');
+      expect(await page.locator('#transcript .bubble').last().evaluate(el => getComputedStyle(el).fontSize)).toBe('16px');
     }
     await expect(draft).toHaveValue('xxxxx');
     const viewportMeta = await page.locator('meta[name="viewport"]').getAttribute('content');
@@ -804,7 +821,7 @@ test('text drafts survive refresh per conversation and clear only after a confir
   await page.getByRole('button', { name: /Scratch conversation/ }).click();
   const exact = '  Unsent draft\nwith whitespace 📝  ';
   await page.getByLabel('Message', { exact: true }).fill(exact);
-  await page.getByRole('button', { name: '← Conversations' }).click();
+  await page.getByRole('button', { name: 'Conversations' }).click();
   await page.getByRole('button', { name: /Other conversation/ }).click();
   await page.getByLabel('Message', { exact: true }).fill('Other draft');
   await page.reload();
@@ -816,16 +833,76 @@ test('text drafts survive refresh per conversation and clear only after a confir
   await page.reload();
   await page.getByRole('button', { name: /Other conversation/ }).click();
   await expect(page.getByLabel('Message', { exact: true })).toHaveValue('');
-  await page.getByRole('button', { name: '← Conversations' }).click();
+  await page.getByRole('button', { name: 'Conversations' }).click();
   await page.getByRole('button', { name: /Scratch conversation/ }).click();
   await expect(page.getByLabel('Message', { exact: true })).toHaveValue(exact);
   expect(sends).toBe(1);
 });
 
+test('accepted messages stay visible across reload until history contains the matching client ID', async ({ page }) => {
+  const text = 'Message visible while waiting for history';
+  let submissionId = '', delivered = false, sends = 0;
+  await routeHistory(page, () => history(otherScratchThread, delivered ? [{
+    turnId: 'matched-turn', item: { id: 'remote-message', type: 'userMessage', text, clientId: submissionId },
+  }] : []));
+  await page.route('**/api/submissions', route => route.fulfill({ json: [] }));
+  await page.route('**/api/threads/thread-2/messages', route => {
+    sends++;
+    submissionId = route.request().postDataJSON().clientSubmissionId;
+    return route.fulfill({ json: { id: submissionId, threadId: 'thread-2', turnId: 'matched-turn', state: 'completed' } });
+  });
+  await pair(page); await page.getByRole('button', { name: /Other conversation/ }).click();
+  await page.locator('#draft').fill(text); await page.locator('#send').click();
+  await expect(page.locator('#draft')).toHaveValue('');
+  await expect(page.locator('.local-message')).toContainText(text);
+  await expect(page.locator('.local-delivery')).toContainText('waiting for history');
+  await page.reload(); await page.getByRole('button', { name: /Other conversation/ }).click();
+  await expect(page.locator('.local-message')).toContainText(text);
+  delivered = true;
+  await page.request.get('http://127.0.0.1:44319/change');
+  await expect(page.locator('#transcript .userMessage')).toHaveCount(1);
+  await expect(page.locator('.local-message')).toHaveCount(0);
+  await expect(page.locator('#transcript')).toContainText(text);
+  expect(sends).toBe(1);
+});
+
+test('a rejected send restores exact text and keeps a local message after re-pairing', async ({ page }) => {
+  await routeHistory(page, () => history(otherScratchThread, []));
+  const text = '  Refill <img> exactly\nsecond line  ';
+  let reject!: () => void;
+  const waitForRejection = new Promise<void>(resolve => { reject = resolve; });
+  await page.route('**/api/threads/thread-2/messages', async route => {
+    expect(route.request().postDataJSON().text).toBe(text);
+    await waitForRejection;
+    await route.fulfill({ status: 409, json: { message: 'The active turn changed.' } });
+  });
+  await pair(page); await page.getByRole('button', { name: /Other conversation/ }).click();
+  await page.locator('#draft').fill(text); await page.locator('#send').click();
+  await expect(page.locator('.local-delivery')).toHaveText('Sending…');
+  await page.locator('#draft').fill('');
+  reject();
+  await expect(page.locator('#draft')).toHaveValue(text);
+  await expect(page.locator('.local-delivery')).toHaveText('Not sent');
+  await expect(page.locator('.local-message .bubble')).toHaveJSProperty('textContent', text);
+  await expect(page.locator('.local-message img')).toHaveCount(0);
+  await page.context().clearCookies();
+  await page.reload();
+  await expect(page.getByRole('button', { name: 'Pair this device', exact: true })).toBeVisible();
+  await expect(page.locator('#transcript')).toBeEmpty();
+  const code = await (await page.request.get('http://127.0.0.1:44319/code')).text();
+  await page.getByLabel('Pairing code').fill(code);
+  await page.getByRole('button', { name: 'Pair this device', exact: true }).click();
+  await page.getByRole('button', { name: /Other conversation/ }).click();
+  await expect(page.locator('#draft')).toHaveValue(text);
+  await expect(page.locator('.local-delivery')).toHaveText('Not sent');
+});
+
 for (const edited of [false, true]) {
   test(`confirmation restored after refresh ${edited ? 'preserves newer edits' : 'clears the captured draft'} without resending`, async ({ page }) => {
-    await routeHistory(page, () => history(otherScratchThread, longTranscript(4)));
     let pending: any, sends = 0;
+    await routeHistory(page, () => history(otherScratchThread, pending?.turnId
+      ? [...longTranscript(4), { turnId: pending.turnId, item: { id: 'confirmed-item', clientId: pending.id, type: 'userMessage', text: 'Captured text' } }]
+      : longTranscript(4)));
     await page.route('**/api/submissions', route => route.fulfill({ json: pending ? [pending] : [] }));
     await page.route('**/api/submissions/*', route => route.fulfill({ json: pending }));
     await page.route('**/api/threads/thread-2/messages', route => {
@@ -841,6 +918,8 @@ for (const edited of [false, true]) {
     pending = { ...pending, state: 'completed', turnId: 'confirmed-turn' };
     await page.reload(); await page.getByRole('button', { name: /Other conversation/ }).click();
     await expect(page.getByLabel('Message', { exact: true })).toHaveValue(edited ? 'Newer unsent edits' : '');
+    await expect(page.locator('#transcript')).toContainText('Captured text');
+    await expect(page.locator('.local-message')).toHaveCount(0);
     const storage = await page.evaluate(() => localStorage.getItem('pocket-drafts-v1'));
     expect(storage ?? '').not.toContain('Captured text');
     expect(sends).toBe(1);
@@ -859,7 +938,7 @@ for (const storage of ['malformed', 'unavailable']) {
     await page.route('**/api/submissions', route => route.fulfill({ json: [] }));
     await pair(page); await page.getByRole('button', { name: /Other conversation/ }).click();
     await page.getByLabel('Message', { exact: true }).fill('Memory fallback');
-    await page.getByRole('button', { name: '← Conversations' }).click();
+    await page.getByRole('button', { name: 'Conversations' }).click();
     await page.getByRole('button', { name: /Other conversation/ }).click();
     await expect(page.getByLabel('Message', { exact: true })).toHaveValue('Memory fallback');
     await expect(page.getByRole('button', { name: 'Send', exact: true })).toBeEnabled();
@@ -915,6 +994,7 @@ test('mobile list fills the screen despite a stale keyboard viewport', async ({ 
   await pair(page);
   const height = () => page.locator('#app').evaluate(el => el.getBoundingClientRect().height);
   await expect.poll(height).toBe(844);
+  await page.getByRole('button', { name: 'Search workspace', exact: true }).click();
   const search = page.getByRole('searchbox');
   await search.fill('Scratch');
   await expect.poll(height).toBe(416);
@@ -923,4 +1003,157 @@ test('mobile list fills the screen despite a stale keyboard viewport', async ({ 
   await expect.poll(height).toBe(844);
   await expect(search).toHaveValue('Scratch');
   await page.screenshot({ path: '.local/viewport-list-recovery.png' });
+});
+
+test('Stop targets the displayed turn, keeps the draft, and disappears when interrupted', async ({ page }) => {
+  let active = true;
+  const thread = () => ({
+    ...otherScratchThread,
+    status: { type: active ? 'active' : 'idle', activeFlags: [] },
+    latestTurn: { id: 'desktop-turn', status: active ? 'inProgress' : 'interrupted' },
+  });
+  await routeHistory(page, () => history(thread(), longTranscript(3)));
+  await pair(page);
+  await page.getByRole('button', { name: /Other conversation/ }).click();
+  const stop = page.getByRole('button', { name: 'Stop response' });
+  await expect(stop).toBeEnabled();
+  await page.locator('#draft').fill('Draft for the next turn');
+  let calls = 0;
+  await page.route('**/api/threads/thread-2/interrupt', async route => {
+    calls++;
+    expect(route.request().postDataJSON()).toEqual({ turnId: 'desktop-turn' });
+    active = false;
+    await route.fulfill({ json: { threadId: 'thread-2', turnId: 'desktop-turn' } });
+  });
+  await stop.click();
+  await expect(stop).toBeHidden();
+  await expect(page.locator('#submission-status')).toContainText('Response stopped.');
+  await expect(page.locator('#draft')).toHaveValue('Draft for the next turn');
+  await expect(page.locator('#send')).toBeEnabled();
+  expect(calls).toBe(1);
+});
+
+test('compact mobile composer fits alongside the actions and the header can open a new chat', async ({ page }) => {
+  await page.setViewportSize({ width: 320, height: 720 });
+  await page.route('**/api/submissions', route => route.fulfill({ json: [] }));
+  await routeHistory(page, () => history(scratchThread, longTranscript(3)));
+  await pair(page);
+  await page.getByRole('button', { name: /Scratch conversation/ }).click();
+  const draft = page.getByRole('textbox', { name: 'Message', exact: true });
+  const send = page.getByRole('button', { name: 'Send', exact: true });
+  await expect(draft).toBeVisible();
+  await expect(page.locator('#transcript')).toContainText('message 2');
+  const initialBox = (await draft.boundingBox())!;
+  const controls = (await send.boundingBox())!;
+  expect(initialBox.x + initialBox.width).toBeLessThanOrEqual(controls.x + 1);
+  expect(Math.abs(initialBox.y - controls.y)).toBeLessThanOrEqual(1);
+  const text = 'First line\nSecond line\nThird line';
+  await draft.fill(text);
+  expect((await draft.boundingBox())!.height).toBeGreaterThan(initialBox.height);
+  await expect(send).toBeEnabled();
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(320);
+  await page.getByRole('button', { name: 'Start a new chat', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'New chat', exact: true })).toBeVisible();
+  await page.getByRole('button', { name: 'Back to conversations', exact: true }).click();
+  await expect(draft).toHaveValue(text);
+});
+
+test('mobile workspace opens chats, previews projects, and passes the first message to project selection', async ({ page }) => {
+  await pair(page);
+  const welcome = page.getByRole('region', { name: 'No conversation selected' });
+  const composer = page.getByRole('textbox', { name: 'Message for a new conversation' });
+  await expect(welcome).toBeVisible();
+  const project = page.locator('#home-project-rows').getByRole('button', { name: 'ui-regressions', exact: true });
+  await expect(project).toBeVisible();
+  const drawer = page.getByRole('button', { name: 'Conversations', exact: true });
+  await drawer.click();
+  await expect(page.locator('#filter')).toBeHidden();
+  await expect.poll(() => page.locator('#welcome').evaluate(el => el.getBoundingClientRect().left)).toBeGreaterThan(0);
+  await page.getByRole('button', { name: 'Search chats', exact: true }).click();
+  await expect(page.locator('#filter')).toBeFocused();
+  await page.locator('#drawer-settings-slot').getByLabel('Settings', { exact: true }).click();
+  await expect(page.getByRole('button', { name: /Reply sound/ })).toBeVisible();
+  await page.keyboard.press('Escape');
+  await page.getByRole('button', { name: 'Close conversations', exact: true }).click();
+  await expect(page.getByRole('button', { name: 'Search workspace', exact: true })).toBeVisible();
+  await composer.fill('Open this project after choosing it.');
+  await page.getByRole('button', { name: 'Continue to project selection', exact: true }).click();
+  await expect(page.getByRole('region', { name: 'New chat', exact: true })).toBeVisible();
+  await expect(page.getByRole('textbox', { name: 'Message for new chat' })).toHaveValue('Open this project after choosing it.');
+  await page.getByRole('button', { name: 'Back to conversations', exact: true }).click();
+  await project.click();
+  await expect(project).toHaveAttribute('aria-expanded', 'true');
+  await expect(page.locator('.home-project-chats').getByRole('button', { name: /Scratch conversation/ })).toBeVisible();
+  await page.getByRole('button', { name: 'New chat in ui-regressions', exact: true }).click();
+  await expect(page.locator('#new-session-project-path')).toHaveText('/scratch/ui-regressions');
+  await expect(page.getByRole('textbox', { name: 'Message for new chat' })).toHaveValue('Open this project after choosing it.');
+});
+
+test.describe('Chinese settings', () => {
+  test.use({ locale: 'zh-CN' });
+  test('shows clear labels and the current notification states', async ({ page }) => {
+    let enabled = true;
+    await page.route('**/api/notifications', route => {
+      if (route.request().method() === 'POST') {
+        expect(route.request().postDataJSON()).toEqual({ enabled: false });
+        enabled = false;
+      }
+      return route.fulfill({ json: { enabled } });
+    });
+    await pair(page);
+    await page.getByRole('button', { name: 'Conversations', exact: true }).click();
+    await page.getByLabel('设置', { exact: true }).click();
+
+    const settings = page.locator('.settings-panel');
+    const sound = settings.getByRole('button', { name: '回复提示音' });
+    const push = settings.getByRole('button', { name: '系统通知' });
+    await expect(settings.getByText('此设备已配对')).toBeVisible();
+    await expect(sound).toHaveAttribute('aria-pressed', 'false');
+    await expect(sound).toContainText('已关闭');
+    await sound.click();
+    await expect(sound).toContainText('已开启');
+    await expect(push).toHaveAttribute('aria-pressed', 'true');
+    await push.click();
+    await expect(push).toHaveAttribute('aria-pressed', 'false');
+    await expect(push).toContainText('已关闭');
+    await expect(settings.getByRole('button', { name: '刷新页面' })).toBeVisible();
+    await expect(settings.getByRole('button', { name: '解除此设备配对' })).toBeVisible();
+  });
+});
+
+test.describe('Mobile drawer swipes', () => {
+  test.use({ hasTouch: true, isMobile: true });
+  test('opens from the left, closes with a left swipe, and leaves draft and code scroll alone', async ({ page, context }) => {
+    await routeHistory(page, () => history(scratchThread, [
+      entry(1, { type: 'agentMessage', text: '```text\n' + 'long output '.repeat(30) + '\n```' }),
+    ]));
+    await pair(page);
+    await page.getByRole('button', { name: /Scratch conversation/ }).tap();
+    const draft = page.locator('#draft');
+    await draft.fill('Keep this draft');
+    await draft.blur();
+    const code = page.locator('.code-block');
+    await expect(code).toBeVisible();
+    const client = await context.newCDPSession(page);
+    const swipe = async (startX: number, startY: number, endX: number, endY: number) => {
+      await client.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x: startX, y: startY }] });
+      for (let step = 1; step <= 4; step++) {
+        await client.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{
+          x: startX + (endX - startX) * step / 4, y: startY + (endY - startY) * step / 4,
+        }] });
+      }
+      await client.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] });
+    };
+    const app = page.locator('#app');
+    const bounds = (await code.boundingBox())!;
+    await swipe(bounds.x + 8, bounds.y + 8, bounds.x + 130, bounds.y + 8);
+    await expect(app).toHaveAttribute('data-drawer', 'closed');
+    await swipe(26, 230, 35, 390);
+    await expect(app).toHaveAttribute('data-drawer', 'closed');
+    await swipe(26, 330, 172, 337);
+    await expect(app).toHaveAttribute('data-drawer', 'open');
+    await swipe(245, 320, 95, 329);
+    await expect(app).toHaveAttribute('data-drawer', 'closed');
+    await expect(draft).toHaveValue('Keep this draft');
+  });
 });

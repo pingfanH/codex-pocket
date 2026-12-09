@@ -175,6 +175,7 @@ test('unpairing during creation closes and clears the form and ignores its late 
   await page.getByRole('button', { name: 'Start chat', exact: true }).click();
   await expect.poll(() => Boolean(pending)).toBe(true);
   await page.locator('#new-session-close').click();
+  await page.getByRole('button', { name: 'Conversations', exact: true }).click();
   await page.getByLabel('Settings', { exact: true }).click();
   await page.getByRole('button', { name: 'Unpair this device', exact: true }).click();
   await expect(page.getByRole('button', { name: 'Pair this device', exact: true })).toBeVisible();

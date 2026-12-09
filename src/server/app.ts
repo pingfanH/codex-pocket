@@ -1,15 +1,24 @@
 import { createServer, type ServerResponse } from 'node:http';
-import { readFile } from 'node:fs/promises';
+import { readFile, realpath } from 'node:fs/promises';
 import { fileURLToPath } from 'node:url';
 import { DaemonAdapter } from '../daemon/adapter.js';
 import { AttachmentStore } from './attachments.js';
 import { AccessControl } from './access.js';
 import { NewSessionManager } from './new-session.js';
 import { PocketError } from '../daemon/types.js';
+import { parseTurnOptions } from '../daemon/turn-options.js';
+import { pairingImage, pairingLink } from './pairing.js';
+import { attachBrowserProxy } from './browser-proxy.js';
+import { fileRequest, str } from './workspace-files.js';
+import { gitRequest, gitRoot } from './workspace-git.js';
+import { WorkspaceTerminals } from './workspace-terminal.js';
+import type { PushNotifications } from './push.js';
+import type { ComputerControlController } from './computer-control.js';
 
-export function createApp(adapter: DaemonAdapter, port = 4317, options: { access: AccessControl; attachments?: AttachmentStore; origin?: string; webRoot?: URL }) {
+export function createApp(adapter: DaemonAdapter, port = 4317, options: { access: AccessControl; push?: PushNotifications; attachments?: AttachmentStore; origin?: string; webRoot?: URL; mobileOrigins?: string[]; workspace?: { defaultRoot: string; terminalBinary?: string }; computerControl?: ComputerControlController }) {
   const publicFiles: Record<string, [string, string]> = {
     '/': ['index.html', 'text/html; charset=utf-8'],
+    '/push-worker.js': ['push-worker.js', 'text/javascript; charset=utf-8'],
     '/app.js': ['app.js', 'text/javascript; charset=utf-8'],
     '/style.css': ['style.css', 'text/css; charset=utf-8'],
     '/apple-touch-icon.png': ['apple-touch-icon.png', 'image/png'],
@@ -23,6 +32,13 @@ export function createApp(adapter: DaemonAdapter, port = 4317, options: { access
   if (address.origin !== origin || (address.protocol !== 'https:' && origin !== `http://127.0.0.1:${port}`) || address.username || address.password) throw new Error('Configure an exact HTTPS PUBLIC_ORIGIN, or use numeric loopback HTTP');
   const { access } = options;
   const newSessions = new NewSessionManager(adapter);
+  const workspace = options.workspace;
+  const terminals = workspace?.terminalBinary ? new WorkspaceTerminals(workspace.terminalBinary, access) : undefined;
+  const osErrors = new Set(['ENOENT', 'ENOTDIR', 'EISDIR', 'EACCES', 'EPERM', 'EEXIST', 'ENOSPC']);
+  async function workspaceRoot(threadId: unknown) {
+    const cwd = threadId === undefined ? workspace!.defaultRoot : await adapter.workingDirectory(str(threadId, 'thread ID', 128));
+    return realpath(cwd);
+  }
   const readJSON = async (req: import('node:http').IncomingMessage, limit = 70 * 1024) => {
     const chunks: Buffer[] = []; let size = 0;
     for await (const chunk of req) { size += chunk.length; if (size > limit) throw new PocketError('size', 'Request too large'); chunks.push(chunk); }
@@ -39,21 +55,126 @@ export function createApp(adapter: DaemonAdapter, port = 4317, options: { access
       if (req.method === 'GET' && req.url === '/healthz' && req.headers.host === `127.0.0.1:${port}`) return json(200, { ok: true });
       if (req.headers.host !== address.host) return json(403, { error: 'origin', message: 'Open Pocket at its configured address' });
       const url = new URL(req.url ?? '/', origin);
-      // Public shell/assets contain no session or conversation data. Normal links and
-      // restored browser tabs may arrive cross-site; API reads/writes remain protected.
-      const publicAsset = req.method === 'GET' && Object.hasOwn(publicFiles, url.pathname);
-      if (!publicAsset && ((req.headers.origin && req.headers.origin !== origin) || req.headers['sec-fetch-site'] === 'cross-site')) return json(403, { error: 'origin', message: 'Open Pocket at its configured address' });
-      if (req.method === 'POST' && (req.headers.origin !== origin || req.headers['content-type'] !== 'application/json' || req.headers['x-pocket-request'] !== '1')) return json(403, { error: 'csrf', message: 'Same-origin JSON request required' });
-      if (req.method === 'POST' && url.pathname === '/api/pair') {
-        const input = await readJSON(req, 1024); await access.pair(req, res, origin, input?.code); return json(200, { authenticated: true });
+      const mobile = url.pathname.startsWith('/api/mobile/');
+      if (mobile) {
+        if (req.headers.origin || req.headers['sec-fetch-site'] || req.headers['x-pocket-client'] !== 'lunel-android') return json(403, { error: 'client', message: 'Native Pocket client required' });
+        if (req.method === 'POST' && req.headers['content-type'] !== 'application/json') return json(403, { error: 'input', message: 'JSON request required' });
+        url.pathname = '/api/' + url.pathname.slice('/api/mobile/'.length);
+      } else {
+        // Public shell/assets may be opened from external links. Browser APIs require the configured origin.
+        const publicAsset = req.method === 'GET' && Object.hasOwn(publicFiles, url.pathname);
+        if (!publicAsset && ((req.headers.origin && req.headers.origin !== origin) || req.headers['sec-fetch-site'] === 'cross-site')) return json(403, { error: 'origin', message: 'Open Pocket at its configured address' });
+        const mutating = req.method === 'POST' || req.method === 'PATCH';
+        if (mutating && (req.headers.origin !== origin || req.headers['content-type'] !== 'application/json' || req.headers['x-pocket-request'] !== '1')) return json(403, { error: 'csrf', message: 'Same-origin JSON request required' });
       }
-      const sessionId = url.pathname.startsWith('/api/') ? await access.authenticate(req, res, origin) : undefined;
-      if (req.method === 'GET' && url.pathname === '/api/session') return json(200, { authenticated: !!sessionId, privateAccess: origin.startsWith('https:') });
+      if (req.method === 'POST' && url.pathname === '/api/pair') {
+        const input = await readJSON(req, 1024);
+        if (mobile) return json(200, access.pairDevice(input?.code));
+        await access.pair(req, res, origin, input?.code); return json(200, { authenticated: true });
+      }
+      const sessionId = mobile ? access.authenticateDevice(req.headers.authorization)
+        : url.pathname.startsWith('/api/') ? await access.authenticate(req, res, origin) : undefined;
+      if (req.method === 'GET' && url.pathname === '/api/session') {
+        return json(200, { authenticated: !!sessionId, ...(!mobile && { privateAccess: origin.startsWith('https:') }) });
+      }
       if (url.pathname.startsWith('/api/') && !sessionId) return json(401, { error: 'unauthorized', message: 'Pair this device to access Codex Pocket' });
-      if (req.method === 'POST' && url.pathname === '/api/logout') { await access.logout(req, res, origin); return json(200, { authenticated: false }); }
-      if (req.method === 'GET' && url.pathname === '/api/status') return json(200, { ...adapter.status(), canAttachImages: !!options.attachments });
+      if (!mobile && url.pathname === '/api/pairing/android') {
+        const addresses = options.mobileOrigins ?? [];
+        if (req.method === 'GET') return json(200, { addresses });
+        if (req.method === 'POST') {
+          const input = await readJSON(req, 1024);
+          if (!addresses.includes(input?.address)) throw new PocketError('input', 'Choose a configured Android address');
+          if (!access.isValid(sessionId)) throw new PocketError('unauthorized', 'This device is unpaired');
+          const { code, expiresAt } = access.issueMobilePairing();
+          const image = await pairingImage(pairingLink(input.address, code));
+          return json(200, { code, expiresAt, image });
+        }
+      }
+      if (!mobile && options.push && url.pathname === '/api/notifications') {
+        if (req.method === 'GET') return json(200, options.push.settings(sessionId!));
+        if (req.method === 'POST') {
+          const input = await readJSON(req, 8192);
+          if (input?.enabled === false) options.push.disable(sessionId!);
+          else if (input?.enabled === true) {
+            if (input.threadId !== undefined) await adapter.attach(input.threadId);
+            if (!access.isValid(sessionId)) throw new PocketError('unauthorized', 'This device is unpaired');
+            options.push.enable(sessionId!, input.subscription);
+            if (input.threadId !== undefined) options.push.follow(sessionId!, input.threadId);
+          } else throw new PocketError('input', 'Choose whether notifications are enabled');
+          return json(200, options.push.settings(sessionId!));
+        }
+      }
+      if (req.method === 'POST' && url.pathname === '/api/logout') {
+        if (mobile) {
+          terminals?.closeOwner(sessionId!);
+          access.revokeDevice(sessionId!);
+          return json(200, { authenticated: false });
+        }
+        await access.logout(req, res, origin);
+        if (sessionId) {
+          try { options.push?.disable(sessionId); } catch { /* Revoking the session also prevents delivery. */ }
+        }
+        return json(200, { authenticated: false });
+      }
+      if (mobile && workspace && req.method === 'POST' && url.pathname === '/api/workspace') {
+        const input = await readJSON(req, 24 * 1024 * 1024);
+        if (!input || typeof input !== 'object' || Array.isArray(input)) throw new PocketError('input', 'Invalid workspace request');
+        const { namespace, action, threadId, payload = {} } = input;
+        if (typeof namespace !== 'string' || typeof action !== 'string' ||
+          !payload || typeof payload !== 'object' || Array.isArray(payload)) throw new PocketError('input', 'Invalid workspace operation');
+        const owner = sessionId!;
+        try {
+          if (namespace === 'terminal' && action !== 'spawn') {
+            if (!terminals) throw new PocketError('unsupported', 'Terminal helper is unavailable');
+            return json(200, terminals.request(owner, action, payload));
+          }
+          const cwd = await workspaceRoot(threadId);
+          const root = namespace === 'workspace' || namespace === 'fs' ? await gitRoot(cwd) ?? cwd : cwd;
+          if (!access.isValid(owner)) throw new PocketError('unauthorized', 'This device is unpaired');
+          if (namespace === 'workspace' && action === 'info') return json(200, { rootDir: root, terminal: !!terminals });
+          if (namespace === 'fs') return json(200, await fileRequest(root, action, payload));
+          if (namespace === 'git') return json(200, await gitRequest(root, action, payload));
+          if (namespace === 'terminal' && terminals) return json(200, await terminals.start(owner, cwd, payload));
+          if (namespace === 'editor' && ['open', 'close', 'rename', 'delete'].includes(action)) {
+            // The editor still reads/writes through fs. This transport has no file watcher.
+            return json(200, {});
+          }
+          throw new PocketError('unsupported', 'Workspace operation is unavailable');
+        } catch (error) {
+          if (error instanceof PocketError) throw error;
+          const code = (error as NodeJS.ErrnoException).code;
+          if (code && osErrors.has(code)) {
+            const messages: Record<string, string> = { ENOENT: 'Path not found', ENOTDIR: 'Path is not a directory',
+              EISDIR: 'Choose a file', EACCES: 'Permission denied', EPERM: 'Permission denied',
+              EEXIST: 'The destination already exists', ENOSPC: 'No space left on the host' };
+            return json(code === 'ENOENT' ? 404 : code === 'EACCES' || code === 'EPERM' ? 403 : 409, { error: code, message: messages[code] });
+          }
+          throw new PocketError('workspace', 'Workspace operation failed on the host');
+        }
+      }
+      if (req.method === 'GET' && url.pathname === '/api/computer-control') {
+        if (!options.computerControl) throw new PocketError('unsupported', 'Computer controls are unavailable');
+        return json(200, await options.computerControl.snapshot(url.searchParams.get('refresh') === '1'));
+      }
+      const computerSetting = /^\/api\/computer-control\/settings\/([a-z]+)$/.exec(url.pathname);
+      // The web UI uses PATCH. The Android client's shared request helper sends
+      // JSON bodies as POST, so accept both transports for the same operation.
+      if ((req.method === 'PATCH' || req.method === 'POST') && computerSetting) {
+        if (!options.computerControl) throw new PocketError('unsupported', 'Computer controls are unavailable');
+        const state = await options.computerControl.update(computerSetting[1], await readJSON(req, 1024));
+        return json(200, { setting: computerSetting[1], state });
+      }
+      if (req.method === 'POST' && url.pathname === '/api/computer-control/screen-off') {
+        if (!options.computerControl) throw new PocketError('unsupported', 'Computer controls are unavailable');
+        return json(200, await options.computerControl.screenOff());
+      }
+      if (req.method === 'GET' && url.pathname === '/api/status') return json(200, { ...adapter.status(), canAttachImages: !!options.attachments, canConfigureTurns: true, canPairAndroid: !!options.mobileOrigins?.length, canControlComputer: !!options.computerControl });
+      if (mobile && req.method === 'GET' && url.pathname === '/api/skills') {
+        return json(200, { skills: await adapter.skills(url.searchParams.get('threadId') ?? undefined) });
+      }
+      if (req.method === 'GET' && url.pathname === '/api/models') return json(200, { models: await adapter.models() });
       if (req.method === 'GET' && url.pathname === '/api/new-session/options') return json(200, await newSessions.options());
-      if (req.method === 'POST' && url.pathname === '/api/new-session') return json(200, await newSessions.create(await readJSON(req, 80 * 1024)));
+      if (req.method === 'POST' && url.pathname === '/api/new-session') return json(200, await newSessions.create(await readJSON(req, 80 * 1024), mobile));
       const newSession = /^\/api\/new-session\/([0-9a-f-]{36})$/i.exec(url.pathname);
       if (req.method === 'GET' && newSession) return json(200, await newSessions.get(newSession[1]));
       if (req.method === 'GET' && url.pathname === '/api/threads') return json(200, await adapter.list());
@@ -77,7 +198,7 @@ export function createApp(adapter: DaemonAdapter, port = 4317, options: { access
       }
       const submission = /^\/api\/submissions\/([a-zA-Z0-9_-]{1,128})$/.exec(url.pathname);
       if (req.method === 'GET' && submission) return json(200, await adapter.submission(submission[1]));
-      const match = /^\/api\/threads\/([a-zA-Z0-9_-]{1,128})\/(history|events|messages)$/.exec(url.pathname);
+      const match = /^\/api\/threads\/([a-zA-Z0-9_-]{1,128})\/(history|events|messages|interrupt|command)$/.exec(url.pathname);
       if (match) {
         const [, id, action] = match;
         if (req.method === 'GET' && action === 'history') {
@@ -90,6 +211,7 @@ export function createApp(adapter: DaemonAdapter, port = 4317, options: { access
           if (streams.size >= 16) throw new PocketError('capacity', 'Too many browser streams');
           const release = await adapter.acquire(id);
           if (res.destroyed) { release(); return; }
+          try { if (!mobile) options.push?.follow(sessionId!, id); } catch { /* A push storage failure cannot block the live transcript. */ }
           res.writeHead(200, { 'Content-Type': 'text/event-stream', Connection: 'keep-alive', 'X-Accel-Buffering': 'no' });
           streams.add(res);
           const write = (event: string, data: unknown) => {
@@ -97,7 +219,7 @@ export function createApp(adapter: DaemonAdapter, port = 4317, options: { access
             res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
           };
           // Metadata only. Clients rehydrate authoritative bounded history on notices.
-          const onEvent = (event: any) => { if (!access.isValid(sessionId)) { res.end(); return; } if (event.params.threadId === id) write('change', { sequence: event.sequence, method: event.method, needsCli: event.requestId !== undefined }); };
+          const onEvent = (event: any) => { if (!access.isValid(sessionId)) { res.end(); return; } if (event.params.threadId === id) write('change', { sequence: event.sequence, method: event.method, needsCli: event.requestId !== undefined, ...(event.method === 'turn/completed' && { turnStatus: event.params.turn?.status, turnId: event.params.turn?.id }) }); };
           const onState = () => { if (!access.isValid(sessionId)) { res.end(); return; } write('connection', adapter.status()); };
           adapter.on('event', onEvent); adapter.on('state', onState);
           write('ready', { rehydrate: true });
@@ -105,17 +227,32 @@ export function createApp(adapter: DaemonAdapter, port = 4317, options: { access
           res.on('close', () => { clearInterval(timer); streams.delete(res); adapter.off('event', onEvent); adapter.off('state', onState); release(); });
           return;
         }
+        if (req.method === 'POST' && action === 'interrupt') {
+          const input = await readJSON(req, 1024);
+          await adapter.interrupt(id, input?.turnId);
+          return json(200, { threadId: id, turnId: input.turnId });
+        }
+        if (mobile && req.method === 'POST' && action === 'command') {
+          return json(200, await adapter.command(id, await readJSON(req, 24 * 1024)));
+        }
         if (req.method === 'POST' && action === 'messages') {
-          if (req.headers.origin !== origin || req.headers['content-type'] !== 'application/json' || req.headers['x-pocket-request'] !== '1') return json(403, { error: 'csrf', message: 'Same-origin JSON request required' });
           const input = await readJSON(req, 28 * 1024 * 1024);
           if (!input || typeof input !== 'object') throw new PocketError('input', 'Invalid message');
           if (typeof input.text !== 'string' || Buffer.byteLength(input.text) > 64 * 1024) throw new PocketError('input', 'Invalid message text');
+          const turnOptions = parseTurnOptions(input.options);
+          const skills = input.skills === undefined ? [] : input.skills;
+          if (!Array.isArray(skills) || skills.length > 16 || skills.some(skill => !skill ||
+            typeof skill.name !== 'string' || skill.name.length > 160 ||
+            typeof skill.path !== 'string' || skill.path.length > 4096)) {
+            throw new PocketError('input', 'Invalid skill selection');
+          }
           if (input.images?.length && !options.attachments) throw new PocketError('unsupported', 'Image attachments unavailable');
           await adapter.assertLoaded(id);
           const images = await options.attachments?.prepare(id, input.clientSubmissionId, input.images) ?? [];
-          return json(200, await adapter.send(id, input.text, input.clientSubmissionId, images, input.question, input.expectedTurnId));
+          return json(200, await adapter.send(id, input.text, input.clientSubmissionId, images, input.question, input.expectedTurnId, turnOptions, skills.map(({ name, path }) => ({ name, path }))));
         }
       }
+      if (mobile) return json(404, { error: 'not-found', message: 'Endpoint unavailable' });
       if (req.method === 'GET' && Object.hasOwn(publicFiles, url.pathname)) {
         const [file, contentType] = publicFiles[url.pathname];
         const data = await readFile(fileURLToPath(new URL(file, options.webRoot ?? new URL('../web/', import.meta.url))));
@@ -126,10 +263,13 @@ export function createApp(adapter: DaemonAdapter, port = 4317, options: { access
       if (res.headersSent) { res.destroy(); return; }
       const code = error instanceof PocketError ? error.code : 'unavailable';
       const message = error instanceof PocketError ? error.message : 'Daemon unavailable; start Codex normally on the computer, or verify the explicitly selected socket';
-      json(({ unauthorized: 401, 'rate-limit': 429, 'not-found': 404, unloaded: 404, unsupported: 409, busy: 409, conflict: 409, input: 400, size: 413, capacity: 429, incompatible: 503 } as Record<string, number>)[code] ?? 503, { error: code, message });
+      json(({ unauthorized: 401, forbidden: 403, workspace: 409, git: 409, terminal: 409, 'rate-limit': 429, 'not-found': 404, unloaded: 404, unsupported: 409, busy: 409, conflict: 409, input: 400, size: 413, capacity: 429, incompatible: 503 } as Record<string, number>)[code] ?? 503, { error: code, message });
     }
   });
+  const closeBrowserProxy = attachBrowserProxy(server, access, address.host);
   return { server, origin, close: async () => {
+    closeBrowserProxy();
+    terminals?.close();
     for (const stream of streams) stream.end();
     server.closeIdleConnections();
     await new Promise<void>((resolve, reject) => server.close(error => error ? reject(error) : resolve()));

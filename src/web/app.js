@@ -1,12 +1,19 @@
+import { playCompletionSound, setSettingsPaired, setupNotifications } from './notifications.js';
 import { renderMarkdown } from './markdown.js';
 import { loadAttachmentDrafts, saveAttachmentDrafts, clearAttachmentDrafts } from './attachment-drafts.js';
+import { mountTurnOptions } from './turn-options.js';
+import { setComputerControlPaired, setupComputerControl } from './computer-control.js';
 const $ = id => document.getElementById(id);
 let selected, source, epoch = 0, cursor, busy = false, dirty = false, timer, threads = [];
+let lastHistoryRead = 0;
 let pickerScope = 'loaded', pickerCursor = null, pickerLoading = false, pickerGeneration = 0, pickerTimer, pickerQuery = '';
 let historyLoading = false, historyFailed = false, historyScrollTimer, historyScrollAt = 0, historyAutoArmed = true;
 const opening = new Set();
 let openIntent = 0;
 const drafts = new Map(), attachments = new Map(), items = new Map(), submissions = new Map();
+const localMessages = new Map();
+const submissionIdPattern = /^[a-zA-Z0-9_-]{1,128}$/;
+const sendStates = ['sending', 'accepted', 'completed', 'failed', 'outcome-unknown'];
 // Text and pending-send metadata, kept on this device across app sessions. Pending IDs guard against
 // duplicate sends even when the server no longer retains its outcome ledger.
 const draftStorageKey = 'pocket-drafts-v1';
@@ -16,6 +23,41 @@ try {
   const stored = JSON.parse(localStorage.getItem(newSessionStorageKey) ?? 'null');
   if (stored && /^[0-9a-f-]{36}$/i.test(stored.requestId ?? '') && typeof stored.directory === 'string' && typeof stored.text === 'string') pendingCreation = { ...stored, state: stored.state === 'failed' ? 'failed' : 'outcome-unknown' };
 } catch { /* A malformed creation record must not prevent the app from loading. */ }
+const conversationOptions = new Map();
+let newChatOptions, models, modelLoading, modelRefreshAt = 0, canConfigureTurns = false;
+const showConversationOptions = mountTurnOptions($('conversation-options'), $('turn-options'), options => {
+  if (!selected) return;
+  if (options) conversationOptions.set(selected.id, options);
+  else conversationOptions.delete(selected.id);
+  updateComposer();
+});
+const showNewChatOptions = mountTurnOptions($('new-chat-options'), $('turn-options'), options => {
+  newChatOptions = options;
+  persistNewChatDraft();
+  updateNewSessionForm();
+});
+
+async function refreshModels() {
+  if (modelLoading || Date.now() < modelRefreshAt) return;
+  const run = creationEpoch;
+  modelLoading = true;
+  try {
+    const result = await api('/api/models', AbortSignal.timeout(15000));
+    if (authenticated && run === creationEpoch) {
+      models = result.models;
+      modelRefreshAt = Date.now() + 60_000;
+    }
+  } catch {
+    if (authenticated && run === creationEpoch) {
+      models ??= null;
+      modelRefreshAt = Date.now() + 15_000;
+    }
+  } finally {
+    modelLoading = false;
+    updateComposer();
+  }
+}
+
 function persistPendingCreation() {
   try {
     if (pendingCreation) localStorage.setItem(newSessionStorageKey, JSON.stringify(pendingCreation));
@@ -31,7 +73,7 @@ try {
   }
   try { sessionStorage.removeItem(draftStorageKey); } catch {}
   const stored = JSON.parse(raw ?? 'null');
-  const validId = id => typeof id === 'string' && /^[a-zA-Z0-9_-]{1,128}$/.test(id);
+  const validId = id => typeof id === 'string' && submissionIdPattern.test(id);
   if (stored?.version === 1) {
     for (const entry of Array.isArray(stored.drafts) ? stored.drafts : []) {
       if (Array.isArray(entry) && validId(entry[0]) && typeof entry[1] === 'string') drafts.set(entry[0], entry[1]);
@@ -41,6 +83,15 @@ try {
         submissions.set(record.threadId, { id: record.id, threadId: record.threadId, text: record.text, imageIds: Array.isArray(record.imageIds) ? record.imageIds.filter(id => typeof id === 'string') : [], state: 'outcome-unknown', message: 'Outcome unknown. Check send status; do not resend.' });
       }
     }
+    for (const record of Array.isArray(stored.localMessages) ? stored.localMessages : []) {
+      if (!record || !validId(record.id) || !validId(record.threadId) || typeof record.text !== 'string' || !sendStates.includes(record.state)) continue;
+      const { id, threadId, text, turnId } = record;
+      const imageCount = Number.isInteger(record.imageCount) && record.imageCount > 0 && record.imageCount <= 4 ? record.imageCount : 0;
+      localMessages.set(id, { id, threadId, text, turnId, imageCount, state: record.state === 'sending' ? 'outcome-unknown' : record.state });
+    }
+    if (!Array.isArray(stored.localMessages)) {
+      for (const record of submissions.values()) rememberLocalMessage(record, record.imageIds.length);
+    }
   }
 } catch { /* Unavailable or malformed storage falls back to in-memory drafts. */ }
 function persistDrafts() {
@@ -48,11 +99,22 @@ function persistDrafts() {
     .map(({ id, threadId, text, imageIds }) => ({ id, threadId, text, imageIds }));
   try {
     const textDrafts = [...drafts].filter(([, text]) => text.length);
-    if (textDrafts.length || pending.length) localStorage.setItem(draftStorageKey, JSON.stringify({ version: 1, drafts: textDrafts, pending }));
+    if (textDrafts.length || pending.length || localMessages.size) localStorage.setItem(draftStorageKey, JSON.stringify({ version: 1, drafts: textDrafts, pending, localMessages: [...localMessages.values()] }));
     else localStorage.removeItem(draftStorageKey);
   } catch { /* Storage denial/quota must not prevent editing or sending. */ }
 }
 function setDraft(threadId, text) { drafts.set(threadId, text); persistDrafts(); }
+function rememberLocalMessage({ id, threadId, text, state, turnId }, imageCount = 0) {
+  if (text.length || imageCount) localMessages.set(id, { id, threadId, text, state, turnId, imageCount });
+}
+function updateLocalMessage(record) {
+  const message = localMessages.get(record.id);
+  if (message) Object.assign(message, { state: record.state, turnId: record.turnId });
+  if (record.state === 'failed' && !record.turnId && record.text && !drafts.get(record.threadId)) {
+    drafts.set(record.threadId, record.text);
+    if (selected?.id === record.threadId) $('draft').value = record.text;
+  }
+}
 let connected = false, ready = false, authenticated = false;
 let canAttachImages = false, canBrowseHistory = false, preparationCount = 0, preparationEpoch = 0;
 const MAX_IMAGES = 4, MAX_SOURCE_BYTES = 20 * 1024 * 1024, MAX_DECODED_BYTES = 8 * 1024 * 1024, MAX_TOTAL_DECODED_BYTES = 20 * 1024 * 1024, MAX_EDGE = 4096;
@@ -95,8 +157,9 @@ function restoreImages() {
 const checking = new Set();
 let initialTranscript = true, followLatest = true, bottomFrame, previousScrollTop = 0, viewportFollowLock = false, readerAnchor;
 const scroller = $('message-scroll');
+setupNotifications(() => selected?.id);
+setupComputerControl();
 const navigationSession = crypto.randomUUID(), navigationThreads = new Map();
-let backPending = false;
 const listNavigation = () => ({ pocket: navigationSession, view: 'list' });
 history.replaceState(listNavigation(), '');
 history.scrollRestoration = 'manual';
@@ -141,20 +204,43 @@ function markCurrentViewed() {
   if (![...items.values()].some(entry => entry.turnId === turn.id)) return;
   receipt.seen = turn.id; saveReadReceipts(); renderThreads();
 }
-const setView = view => { $('app').dataset.view = view; $('welcome').hidden = view !== 'list'; $('new-session').hidden = view !== 'new-session'; };
+const compactLayout = matchMedia('(max-width: 800px)');
+function setDrawerSearch(open) {
+  $('app').dataset.drawerSearch = open ? 'open' : 'closed';
+  $('picker-search').setAttribute('aria-expanded', String(open));
+}
+function setDrawerOpen(open) {
+  $('app').dataset.drawer = open ? 'open' : 'closed';
+  for (const id of ['back', 'home-menu']) $(id).setAttribute('aria-expanded', String(open));
+  $('close-picker').hidden = !open;
+  $('picker-scrim').hidden = !open;
+  const settings = $('settings');
+  const slot = $(open ? 'drawer-settings-slot' : 'header-settings-slot');
+  if (settings.parentElement !== slot) {
+    settings.open = false;
+    slot.append(settings);
+  }
+  document.querySelector('.appbar').inert = open;
+  $('conversation').inert = $('welcome').inert = open;
+  setDrawerSearch(open && (pickerScope === 'all' || !!$('filter').value.trim()));
+}
+function setHomeSearch(open) {
+  $('app').dataset.homeSearch = open ? 'open' : 'closed';
+  $('home-search').setAttribute('aria-expanded', String(open));
+}
+function setView(view) {
+  setDrawerOpen(false);
+  $('app').dataset.view = view;
+  if (view === 'list') setHomeSearch(pickerScope === 'all' || !!$('filter').value.trim());
+  $('welcome').hidden = view !== 'list';
+  $('new-session').hidden = view !== 'new-session';
+}
 function icon(kind) {
   const svg = document.createElementNS('http://www.w3.org/2000/svg', 'svg'); svg.setAttribute('viewBox', '0 0 24 24'); svg.setAttribute('aria-hidden', 'true');
   const path = document.createElementNS(svg.namespaceURI, 'path');
-  path.setAttribute('d', ({ chevron: 'm9 5 7 7-7 7', copy: 'M9 5H5v14h10v-4M9 3h10v12H9z', check: 'm5 12 4 4L19 6', up: 'M12 19V5m-6 6 6-6 6 6', folder: 'M3 7V5h7l2 2h9v13H3Z' })[kind]); svg.append(path); return svg;
+  path.setAttribute('d', ({ chevron: 'm9 5 7 7-7 7', copy: 'M9 5H5v14h10v-4M9 3h10v12H9z', check: 'm5 12 4 4L19 6', up: 'M12 19V5m-6 6 6-6 6 6', folder: 'M3 7V5h7l2 2h9v13H3Z', compose: 'M12 5H7a2 2 0 0 0-2 2v10a2 2 0 0 0 2 2h10a2 2 0 0 0 2-2v-5M11 13l1-4 6-6 3 3-6 6z', chat: 'M4 5h16v11H9l-5 4z' })[kind]); svg.append(path); return svg;
 }
 function projectName(thread) { return thread.cwd?.split('/').filter(Boolean).at(-1) || 'Codex'; }
-function avatarFor(thread) {
-  const project = projectName(thread);
-  const words = project.split(/[-_ .]+/);
-  const text = (words.length > 1 ? words.slice(0, 2).map(w => w[0]).join('') : project.slice(0, 2)).toUpperCase();
-  const colors = ['#7184b4', '#9c7bb6', '#b18c66', '#6a9b90', '#bd7c89'];
-  return { text, color: colors[[...project].reduce((n, char) => n + char.charCodeAt(0), 0) % colors.length] };
-}
 function timeLabel(seconds) {
   if (!seconds) return '';
   const date = new Date(seconds * 1000), today = new Date();
@@ -181,53 +267,117 @@ function setActivity(thread, blocked = false) {
   const text = activity(thread, blocked);
   showActivity(text, /Needs action/.test(text) ? 'blocked' : thread.status.type);
 }
-async function api(path) { const res = await fetch(path, { cache: 'no-store' }); const body = await res.json(); if (!res.ok) { const err = new Error(body.message); err.code = body.error; if (res.status === 401) showPairing(); throw err; } return body; }
+async function api(path, signal) { const res = await fetch(path, { cache: 'no-store', signal }); const body = await res.json(); if (!res.ok) { const err = new Error(body.message); err.code = body.error; if (res.status === 401) showPairing(); throw err; } return body; }
 function error(err) { $('error').textContent = typeof err === 'string' ? err : err.message; }
 function activity(thread, blocked = false) { return blocked || thread.status.activeFlags?.some(f => /approval|input/i.test(f)) ? 'Needs action in Codex CLI' : thread.status.type === 'active' ? 'Working' : thread.status.type === 'systemError' ? 'Turn failed' : thread.status.type; }
 async function status() {
   if (!authenticated) return;
-  try { const state = await api('/api/status'); setConnection(state.connection); connected = state.connection === 'connected'; canAttachImages = state.canAttachImages === true; canBrowseHistory = state.canBrowseHistory === true; updateHistoryCapability(); updateComposer(); }
+  try { const state = await api('/api/status', AbortSignal.timeout(25000)); setConnection(state.connection); connected = state.connection === 'connected'; canAttachImages = state.canAttachImages === true; canBrowseHistory = state.canBrowseHistory === true; canConfigureTurns = state.canConfigureTurns === true; $('pair-android').hidden = !state.canPairAndroid; updateHistoryCapability(); updateComposer(); if (connected && canConfigureTurns) void refreshModels(); }
   catch { setConnection('offline'); connected = false; canAttachImages = false; canBrowseHistory = false; updateHistoryCapability(); updateComposer(); }
 }
 function titleFor(thread) { return thread.name?.trim() || thread.preview?.trim() || 'Untitled conversation'; }
+function updateConversationTitle(thread) {
+  $('title').textContent = titleFor(thread);
+  $('project').textContent = projectName(thread);
+  $('project').title = thread.cwd;
+}
 function updateHistoryCapability() {
-  $('scope-all').hidden = !canBrowseHistory;
+  $('scope-all').hidden = $('picker-library').hidden = !canBrowseHistory;
   if (!canBrowseHistory && pickerScope === 'all') setPickerScope('loaded');
 }
 function loadedThreads() {
   const filter = $('filter').value.trim().toLowerCase();
   return threads.filter(thread => !filter || `${thread.name ?? ''} ${thread.preview ?? ''} ${thread.cwd ?? ''}`.toLowerCase().includes(filter));
 }
+const expandedProjects = new Set();
+function renderHomeProjects() {
+  const groups = new Map();
+  for (const thread of threads) {
+    if (thread.loaded === false || !thread.cwd?.startsWith('/')) continue;
+    if (!groups.has(thread.cwd) && groups.size < 4) groups.set(thread.cwd, []);
+    groups.get(thread.cwd)?.push(thread);
+  }
+  const projects = $('home-project-rows');
+  const fingerprint = JSON.stringify([...groups].map(([path, chats]) =>
+    [path, expandedProjects.has(path) ? chats.map(({ id, name, preview, status }) => [id, name, preview, status, readReceipts.get(id)]) : null]));
+  if (fingerprint === projects.dataset.paths) return;
+  const focused = document.activeElement;
+  const focusedProject = projects.contains(focused) ? focused.dataset.project : undefined;
+  projects.dataset.paths = fingerprint;
+  projects.replaceChildren(...[...groups].map(([path, chats]) => {
+    const expanded = expandedProjects.has(path);
+    const project = document.createElement('div');
+    project.className = 'home-project-group';
+    const row = document.createElement('div');
+    row.className = 'home-project';
+    const toggle = document.createElement('button');
+    const title = projectName({ cwd: path });
+    const name = document.createElement('span');
+    name.textContent = title;
+    toggle.type = 'button';
+    toggle.title = path;
+    toggle.dataset.project = path;
+    toggle.setAttribute('aria-expanded', String(expanded));
+    toggle.append(icon('folder'), name, icon('chevron'));
+    toggle.onclick = () => {
+      if (expanded) expandedProjects.delete(path);
+      else expandedProjects.add(path);
+      renderHomeProjects();
+    };
+    const compose = document.createElement('button');
+    compose.type = 'button';
+    compose.className = 'icon-button';
+    compose.setAttribute('aria-label', `New chat in ${title}`);
+    compose.append(icon('compose'));
+    compose.onclick = () => openHomeDraft(path);
+    row.append(toggle, compose);
+    project.append(row);
+    if (expanded) {
+      const projectChats = document.createElement('div');
+      projectChats.className = 'home-project-chats';
+      projectChats.append(...chats.map(thread => threadButton(thread)));
+      project.append(projectChats);
+    }
+    return project;
+  }));
+  if (focusedProject) {
+    [...projects.querySelectorAll('[data-project]')].find(button => button.dataset.project === focusedProject)?.focus({ preventScroll: true });
+  }
+}
+function threadButton(thread) {
+  const button = document.createElement('button'); button.className = 'thread'; button.dataset.threadId = thread.id;
+  button.dataset.loaded = String(thread.loaded !== false); button.disabled = opening.has(thread.id) || pickerLoading;
+  button.setAttribute('aria-current', String(selected?.id === thread.id)); button.title = thread.cwd;
+  const main = document.createElement('span'); main.className = 'thread-main';
+  const metadata = document.createElement('span'); metadata.className = 'thread-meta';
+  const title = document.createElement('strong'); title.textContent = titleFor(thread);
+  const recency = thread.recencyAt ?? thread.updatedAt;
+  const time = document.createElement('time'); time.textContent = timeLabel(recency);
+  if (recency) { time.dateTime = new Date(recency * 1000).toISOString(); time.title = new Date(recency * 1000).toLocaleString(); }
+  const project = document.createElement('small'); project.textContent = projectName(thread);
+  metadata.append(project, time);
+  main.append(title, metadata);
+  const glyph = icon('chat'); glyph.classList.add('thread-glyph');
+  button.append(glyph, main);
+  const blocked = /Needs action/.test(activity(thread)), active = thread.status?.type === 'active';
+  const receipt = readReceipts.get(thread.id), unread = receipt?.finished && receipt.finished !== receipt.seen;
+  if (blocked || active || unread) {
+    const state = document.createElement('span');
+    state.className = `thread-state${blocked ? ' blocked' : active ? '' : ' unread'}`;
+    state.title = blocked ? 'Needs action in Codex CLI' : active ? 'Working' : 'Finished — not viewed';
+    state.setAttribute('aria-label', state.title); button.append(state);
+  }
+  button.onclick = () => openOrSelect(thread);
+    return button;
+}
 function renderThreads() {
+  const compactHome = compactLayout.matches && $('app').dataset.view === 'list' && $('app').dataset.drawer !== 'open';
+  const preview = compactHome && pickerScope === 'loaded' && !$('filter').value.trim();
   const shown = pickerScope === 'loaded' ? loadedThreads() : threads;
   $('threads').replaceChildren();
-  for (const thread of shown) {
-    const button = document.createElement('button'); button.className = 'thread'; button.dataset.threadId = thread.id;
-    button.dataset.loaded = String(thread.loaded !== false); button.disabled = opening.has(thread.id) || pickerLoading;
-    button.setAttribute('aria-current', String(selected?.id === thread.id)); button.title = thread.cwd;
-    const avatar = document.createElement('span'); avatar.className = 'avatar'; avatar.setAttribute('aria-hidden', 'true');
-    const style = avatarFor(thread); avatar.textContent = style.text; avatar.style.setProperty('--avatar', style.color);
-    const main = document.createElement('span'); main.className = 'thread-main';
-    const top = document.createElement('span'); top.className = 'thread-top';
-    const title = document.createElement('strong'); title.textContent = titleFor(thread);
-    const recency = thread.recencyAt ?? thread.updatedAt;
-    const time = document.createElement('time'); time.textContent = timeLabel(recency);
-    if (recency) { time.dateTime = new Date(recency * 1000).toISOString(); time.title = new Date(recency * 1000).toLocaleString(); }
-    top.append(title, time);
-    const project = document.createElement('small'); project.textContent = projectName(thread);
-    main.append(top, project);
-    const chevron = icon('chevron'); chevron.classList.add('thread-chevron');
-    button.append(avatar, main, chevron);
-    const blocked = /Needs action/.test(activity(thread)), active = thread.status?.type === 'active';
-    const receipt = readReceipts.get(thread.id), unread = receipt?.finished && receipt.finished !== receipt.seen;
-    if (blocked || active || unread) {
-      const state = document.createElement('span');
-      state.className = `thread-state${blocked ? ' blocked' : active ? '' : ' unread'}`;
-      state.title = blocked ? 'Needs action in Codex CLI' : active ? 'Working' : 'Finished — not viewed';
-      state.setAttribute('aria-label', state.title); button.append(state);
-    }
-    button.onclick = () => openOrSelect(thread); $('threads').append(button);
-  }
+  for (const thread of preview ? shown.slice(0, 4) : shown) $('threads').append(threadButton(thread));
+  $('home-more').hidden = !preview || shown.length <= 4;
+  if (compactHome) renderHomeProjects();
   $('more-threads').hidden = pickerScope !== 'all' || !pickerCursor || pickerLoading || threads.length >= 1000;
   if (!$('threads').childElementCount && !pickerLoading) { const empty = document.createElement('p'); empty.className = 'list-empty'; empty.textContent = pickerScope === 'loaded' && $('filter').value.trim() ? 'No results' : 'No conversations'; $('threads').append(empty); }
 }
@@ -242,6 +392,7 @@ function restoreNewChatDraft() {
   try {
     const saved = JSON.parse(localStorage.getItem(newChatDraftKey) ?? 'null');
     if (!saved || typeof saved.text !== 'string' || typeof saved.directory !== 'string') return;
+    newChatOptions = saved.options;
     $('new-session-text').value = saved.text; $('new-session-directory').value = saved.directory;
     $('new-session-folder').value = typeof saved.newDirectoryName === 'string' ? saved.newDirectoryName : '';
     newSessionMode = saved.newDirectoryName !== undefined ? 'new' : 'existing'; newSessionChosen = !!saved.chosen;
@@ -250,6 +401,8 @@ function restoreNewChatDraft() {
 }
 function updateNewSessionForm() {
   const locked = !!pendingCreation && ['creating', 'outcome-unknown'].includes(pendingCreation.state), failed = pendingCreation?.state === 'failed';
+  $('new-chat-options').hidden = !canConfigureTurns;
+  showNewChatOptions(models, newChatOptions, !connected || locked);
   const path = $('new-session-directory').value, name = $('new-session-folder').value;
   $('new-session-choose').hidden = !newSessionChoosing;
   $('new-session-folder-editor').hidden = !newSessionEditor;
@@ -303,22 +456,27 @@ async function loadNewSessionOptions() {
   } catch (err) { $('new-session-empty').hidden = false; $('new-session-empty').textContent = 'Recent projects unavailable. You can enter a folder path instead.'; }
 }
 function captureNewSessionForm() {
-  return { directory: $('new-session-directory').value, newDirectoryName: newSessionKind() === 'new' ? $('new-session-folder').value : undefined, text: $('new-session-text').value };
+  return { directory: $('new-session-directory').value, newDirectoryName: newSessionKind() === 'new' ? $('new-session-folder').value : undefined, text: $('new-session-text').value, ...(newChatOptions && { options: newChatOptions }) };
 }
 function seedCreatedSession(record) {
   const showCreated = ['new-session', 'loading'].includes($('app').dataset.view);
   if (!/^[a-zA-Z0-9_-]{1,128}$/.test(record?.thread?.id ?? '') || typeof record.thread.cwd !== 'string' || typeof record.thread.status?.type !== 'string') throw new Error('Invalid new chat response');
   const thread = { ...record.thread, loaded: true }, submission = record.submission;
   if (!/^[a-zA-Z0-9_-]{1,128}$/.test(submission?.id ?? '') || submission.threadId !== thread.id || !['sending', 'accepted', 'completed', 'failed', 'outcome-unknown'].includes(submission.state)) throw new Error('Invalid first-message outcome');
-  submissions.set(thread.id, { ...submission, text: pendingCreation?.text ?? '' });
+  const firstMessage = { ...submission, text: pendingCreation?.text ?? '' };
+  if (pendingCreation?.options) conversationOptions.set(thread.id, pendingCreation.options);
+  newChatOptions = undefined;
+  submissions.set(thread.id, firstMessage);
   const unresolved = !submission.turnId;
   if (unresolved) {
     const text = pendingCreation?.text ?? submission?.text ?? '';
     drafts.set(thread.id, text);
     const current = submissions.get(thread.id) ?? { id: submission?.id, threadId: thread.id, text, state: 'outcome-unknown' };
     current.text = text; current.state = submission.state === 'failed' ? 'failed' : 'outcome-unknown'; current.message = submission?.message ?? 'First message outcome unknown. Check send status; do not resend.';
-    submissions.set(thread.id, current); persistDrafts();
+    submissions.set(thread.id, current);
   }
+  rememberLocalMessage(firstMessage);
+  persistDrafts();
   pendingCreation = undefined; persistPendingCreation();
   threads = threads.filter(entry => entry.id !== thread.id); mergeThreads([thread]);
   $('new-session').hidden = true;
@@ -401,7 +559,7 @@ function setPickerScope(scope) {
   pickerScope = scope; pickerQuery = $('filter').value.trim(); pickerCursor = null; ++pickerGeneration;
   $('scope-loaded').setAttribute('aria-pressed', String(scope === 'loaded')); $('scope-all').setAttribute('aria-pressed', String(scope === 'all'));
   $('filter').setAttribute('aria-label', scope === 'all' ? 'Search conversations in All' : 'Filter by title or project');
-  $('filter').placeholder = scope === 'all' ? 'Search conversations' : 'Search'; void loadPicker();
+  $('filter').placeholder = scope === 'all' ? 'Search conversations' : 'Search chats'; void loadPicker();
 }
 function setPickerQuery(value) {
   pickerQuery = value.trim(); pickerCursor = null; ++openIntent;
@@ -476,6 +634,40 @@ function settleBottom() {
     if (current === epoch && selected && followLatest) scrollToLatest();
   });
 }
+function renderLocalMessages(threadId, existingRows, nextRows) {
+  for (const message of localMessages.values()) {
+    if (message.threadId !== threadId) continue;
+    const key = `local/${message.id}`, existing = existingRows.get(key);
+    const status = message.turnId ? 'Sent · waiting for history' : ({
+      sending: 'Sending…', failed: 'Not sent', 'outcome-unknown': 'Send status unknown',
+    }[message.state] ?? 'Waiting for send confirmation');
+    if (existing?.itemSignature === status) { nextRows.push(existing); continue; }
+    const row = document.createElement('article');
+    row.className = 'message userMessage local-message'; row.dataset.key = key;
+    row.itemSignature = status;
+    row.setAttribute('aria-label', 'You');
+    const bubble = document.createElement('div');
+    bubble.className = 'bubble';
+    bubble.textContent = [message.text, message.imageCount ? `${message.imageCount} attached image${message.imageCount === 1 ? '' : 's'}` : ''].filter(Boolean).join('\n');
+    const label = document.createElement('small');
+    label.className = 'local-delivery'; label.textContent = status;
+    row.append(bubble, label); nextRows.push(row);
+  }
+}
+function reconcileLocalMessages(threadId, entries) {
+  let changed = false;
+  for (const { item, turnId } of entries) {
+    if (item.type !== 'userMessage' || localMessages.get(item.clientId)?.threadId !== threadId) continue;
+    const pending = submissions.get(threadId);
+    if (pending?.id === item.clientId) {
+      pending.inHistory = true;
+      if (!pending.turnId) applySubmission(threadId, { id: pending.id, threadId, turnId, state: 'accepted' });
+    }
+    localMessages.delete(item.clientId);
+    changed = true;
+  }
+  if (changed) persistDrafts();
+}
 function render(preservePosition = false) {
   if (preservePosition) viewportFollowLock = false;
   const follow = !preservePosition && (initialTranscript || followLatest);
@@ -532,6 +724,7 @@ function render(preservePosition = false) {
     nextRows.push(row);
     row.querySelectorAll('.code-block').forEach((pre, i) => { pre.dataset.key = `${key}/${i}`; pre.scrollLeft = codeScroll.get(pre.dataset.key) ?? 0; });
   }
+  renderLocalMessages(selected?.id, existingRows, nextRows);
   let position = transcript.firstChild;
   for (const row of nextRows) {
     if (row !== position) transcript.insertBefore(row, position);
@@ -551,7 +744,7 @@ async function hydrate(older = false) {
   const requestedCursor = cursor;
   if (older) { historyAutoArmed = false; historyLoading = true; updateHistoryControl(); }
   try {
-    const page = await api(`/api/threads/${id}/history${older ? `?cursor=${encodeURIComponent(requestedCursor)}` : ''}`);
+    const page = await api(`/api/threads/${id}/history${older ? `?cursor=${encodeURIComponent(requestedCursor)}` : ''}`, AbortSignal.timeout(25000));
     // A slow response may arrive after the reader has started another swipe.
     // Hold the prepend until that motion settles, without starting another read.
     while (older && current === epoch && Date.now() - historyScrollAt < 180) {
@@ -565,13 +758,28 @@ async function hydrate(older = false) {
       for (const [key, value] of items) combined.set(key, value);
       items.clear(); for (const [key, value] of combined) items.set(key, value);
       cursor = page.nextCursor; historyFailed = false;
+      reconcileLocalMessages(id, page.data);
       render(true); updateHistoryControl(); restoreReaderAnchor();
     } else {
+      // A reconnect can skip more than one page. Keep older rows only if this
+      // window still overlaps them, so the cursor can always reach the gap.
+      const first = page.data[0];
+      const firstKey = first && `${first.turnId}/${first.item.id}`;
+      if (page.nextCursor && items.has(firstKey)) {
+        let inWindow = false;
+        for (const key of items.keys()) {
+          if (key === firstKey) inWindow = true;
+          if (inWindow) items.delete(key);
+        }
+      } else items.clear();
+      if (!items.size) cursor = page.nextCursor;
+      lastHistoryRead = Date.now();
       for (const entry of page.data) items.set(`${entry.turnId}/${entry.item.id}`, entry);
+      reconcileLocalMessages(id, page.data);
       render();
     }
     if (older || cursor === undefined) cursor = page.nextCursor;
-    updateHistoryControl(); setActivity(page.thread, page.blocked); selected = { ...page.thread, blocked: page.blocked, question: page.question ?? null }; ready = true; observeCompletions([page.thread]); markCurrentViewed(); renderThreads(); updateComposer(); $('error').textContent = '';
+    updateHistoryControl(); updateConversationTitle(page.thread); setActivity(page.thread, page.blocked); selected = { ...page.thread, blocked: page.blocked, question: page.question ?? null }; ready = true; observeCompletions([page.thread]); markCurrentViewed(); renderThreads(); updateComposer(); $('error').textContent = '';
   } catch (err) { if (current === epoch) { if (older) historyFailed = true; error(err); } }
   finally {
     busy = false;
@@ -606,28 +814,71 @@ function schedule() { if (!timer) timer = setTimeout(() => { timer = undefined; 
 function select(thread, navigate = false) {
   if (navigate) recordConversation(thread);
   source?.close(); ++epoch; selected = thread; ready = false; initialTranscript = true; followLatest = true; viewportFollowLock = false; historyLoading = false; historyFailed = false; historyAutoArmed = true; setView('conversation'); items.clear(); cursor = undefined;
-  $('picker').hidden = true; $('conversation').hidden = false; $('title').textContent = titleFor(thread); $('project').textContent = projectName(thread); $('project').title = thread.cwd;
-  const avatar = avatarFor(thread); $('contact-avatar').textContent = avatar.text; $('contact-avatar').style.setProperty('--avatar', avatar.color); renderThreads();
+  $('picker').hidden = false; $('conversation').hidden = false;
+  updateConversationTitle(thread);
+  renderThreads();
   $('history-bound').hidden = true; $('older').hidden = true; $('new-content').hidden = true;
   delete $('older').parentElement.dataset.paged;
   $('draft').value = drafts.get(thread.id) ?? ''; $('transcript').replaceChildren(); previousScrollTop = scroller.scrollTop; showActivity('Connecting', 'connecting'); resizeDraft(); updateComposer();
-  source = new EventSource(`/api/threads/${thread.id}/events`);
-  const current = epoch;
-  source.addEventListener('ready', () => { if (current === epoch) void hydrate(); });
-  source.addEventListener('change', event => { if (current !== epoch) return; const notice = JSON.parse(event.data); if (notice.method === 'turn/completed') $('announcement').textContent = 'Reply finished'; if (notice.needsCli) { selected.blocked = true; setActivity(selected, true); } if (notice.method === 'turn/started') { selected.question = null; selected.status = { type: 'active' }; setActivity(selected, selected.blocked); } updateComposer(); schedule(); });
-  source.addEventListener('connection', event => { if (current !== epoch) return; const state = JSON.parse(event.data); setConnection(state.connection); connected = state.connection === 'connected'; ready = false; updateComposer(); if (state.connection === 'connected') { source.close(); select(selected); } });
-  source.onerror = () => { if (current !== epoch) return; setConnection('reconnecting'); ready = false; updateComposer(); void status(); };
+  if ([...localMessages.values()].some(message => message.threadId === thread.id)) render();
+  lastHistoryRead = 0;
+  connectEvents();
   void checkSubmission(thread.id);
 }
+function connectEvents() {
+  source?.close();
+  const stream = source = new EventSource(`/api/threads/${selected.id}/events`);
+  const current = epoch;
+  const isCurrent = () => current === epoch && source === stream;
+  stream.addEventListener('ready', () => { if (isCurrent()) void hydrate(); });
+  stream.addEventListener('change', event => {
+    if (!isCurrent()) return;
+    const notice = JSON.parse(event.data);
+    if (notice.method === 'turn/completed') {
+      $('announcement').textContent = 'Reply finished';
+      if (notice.turnId && ['completed', 'failed'].includes(notice.turnStatus)) playCompletionSound(selected.id, notice.turnId);
+    }
+    if (notice.needsCli) { selected.blocked = true; setActivity(selected, true); }
+    if (notice.method === 'turn/started') { selected.question = null; selected.status = { type: 'active' }; setActivity(selected, selected.blocked); }
+    updateComposer();
+    schedule();
+  });
+  stream.addEventListener('connection', event => {
+    if (!isCurrent()) return;
+    const state = JSON.parse(event.data);
+    setConnection(state.connection);
+    connected = state.connection === 'connected';
+    ready = false;
+    updateComposer();
+    if (connected) connectEvents();
+  });
+  stream.onerror = () => {
+    if (!isCurrent()) return;
+    setConnection('reconnecting');
+    ready = false;
+    updateComposer();
+  };
+}
+const stopping = new Set();
+let stopFeedback;
 function updateComposer() {
   if ($('app').dataset.view === 'new-session') updateNewSessionForm();
   const pending = selected && submissions.get(selected.id);
   const questionReply = selected?.question && !selected.blocked && (selected.status.type === 'idle' || (selected.status.type === 'active' && selected.latestTurn?.id === selected.question.turnId));
   const activeTurnId = selected?.status.type === 'active' && selected.latestTurn?.status === 'inProgress' ? selected.latestTurn.id : null;
+  const stopKey = activeTurnId && `${selected.id}/${activeTurnId}`;
+  const stopPending = stopping.has(stopKey);
+  const lastStop = stopKey && stopFeedback?.key === stopKey ? stopFeedback : undefined;
+  $('stop').hidden = !activeTurnId;
+  $('stop').disabled = !connected || !ready || stopPending || !!lastStop?.confirmed;
+  $('stop').setAttribute('aria-busy', String(stopPending));
   const targetTurnId = activeTurnId ?? (questionReply ? selected.question.turnId : null);
-  const locked = pending && (['sending', 'outcome-unknown'].includes(pending.state) || (pending.state === 'accepted' && (!targetTurnId || pending.turnId !== targetTurnId)));
+  const locked = pending && !pending.inHistory && (['sending', 'outcome-unknown'].includes(pending.state) || (pending.state === 'accepted' && (!targetTurnId || pending.turnId !== targetTurnId)));
+  $('conversation-options').hidden = !canConfigureTurns;
+  showConversationOptions(models, conversationOptions.get(selected?.id), !selected || !connected || !!locked);
   const draftImages = selected ? attachments.get(selected.id) ?? [] : [];
-  $('send').disabled = !selected || !connected || !ready || ((!['idle', 'systemError'].includes(selected.status.type) || selected.latestTurn?.status === 'inProgress') && !activeTurnId) || selected.blocked || !!locked || !!preparationCount || (draftImages.length > 0 && !canAttachImages) || (!$('draft').value.trim() && !draftImages.length);
+  $('send').hidden = !!activeTurnId && !$('draft').value.trim() && !draftImages.length;
+  $('send').disabled = !selected || !connected || !ready || stopPending || ((!['idle', 'systemError'].includes(selected.status.type) || selected.latestTurn?.status === 'inProgress') && !activeTurnId) || selected.blocked || !!locked || !!preparationCount || (draftImages.length > 0 && !canAttachImages) || (!$('draft').value.trim() && !draftImages.length);
   $('attach').disabled = !selected || !canAttachImages || !!locked || !!preparationCount || draftImages.length >= MAX_IMAGES;
   $('attach').title = canAttachImages ? 'Attach images' : 'Image attachments unavailable';
   $('send').setAttribute('aria-label', pending?.state === 'sending' ? 'Sending…' : 'Send');
@@ -635,7 +886,11 @@ function updateComposer() {
   $('send').title = questionReply ? 'Reply to question' : activeTurnId ? 'Send follow-up' : 'Send';
   $('draft').placeholder = questionReply ? 'Reply to question' : activeTurnId ? 'Follow-up' : 'Message';
   const turnError = selected?.status.type === 'systemError' ? selected.latestTurn?.error || 'The last turn failed. You can send a new message to try again.' : '';
-  $('submission-status').textContent = pending && ['failed', 'outcome-unknown'].includes(pending.state) ? pending.message ?? turnError : turnError;
+  const sendStatus = pending && ['failed', 'outcome-unknown'].includes(pending.state) ? pending.message ?? turnError : turnError;
+  const stopped = selected?.latestTurn?.status === 'interrupted';
+  $('submission-status').textContent = stopPending ? 'Stopping response…'
+    : lastStop ? lastStop.message
+    : sendStatus || (stopped ? 'Response stopped.' : '');
   $('submission-status').dataset.state = pending?.state ?? '';
   resizeDraft();
   $('check-submission').hidden = pending?.state !== 'outcome-unknown';
@@ -726,7 +981,9 @@ async function addImageFiles(fileList) {
 function applySubmission(threadId, result) {
   const previous = submissions.get(threadId);
   if (!previous || previous.id !== result.id || result.threadId !== threadId) return;
+  if (previous.inHistory && !result.turnId) return;
   Object.assign(previous, result);
+  updateLocalMessage(previous);
   // Only clear the captured draft once acceptance is authoritative. Preserve edits made meanwhile.
   if (result.turnId) {
     if (typeof previous.text === 'string' && drafts.get(threadId) === previous.text) {
@@ -756,31 +1013,72 @@ async function checkSubmission(threadId) {
   checking.add(pending.id);
   try { applySubmission(threadId, await api(`/api/submissions/${pending.id}`)); }
   catch (err) {
-    if (err.code === 'not-found') { pending.state = 'outcome-unknown'; pending.message = 'Send status unavailable. Check Codex CLI before sending again.'; }
-  } finally { checking.delete(pending.id); updateComposer(); }
+    if (err.code === 'not-found' && !pending.turnId) {
+      pending.state = 'outcome-unknown'; pending.message = 'Send status unavailable. Check Codex CLI before sending again.';
+      updateLocalMessage(pending); persistDrafts();
+    }
+  } finally {
+    checking.delete(pending.id); updateComposer();
+    if (selected?.id === threadId && localMessages.has(pending.id)) render();
+  }
 }
+$('stop').onclick = async () => {
+  if ($('stop').hidden || $('stop').disabled) return;
+  const threadId = selected.id, turnId = selected.latestTurn.id;
+  const key = `${threadId}/${turnId}`;
+  stopping.add(key);
+  stopFeedback = undefined;
+  updateComposer();
+  try {
+    const response = await fetch(`/api/threads/${threadId}/interrupt`, {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Pocket-Request': '1' },
+      body: JSON.stringify({ turnId }), signal: AbortSignal.timeout(25000),
+    });
+    const result = await response.json();
+    if (response.ok && result.threadId === threadId && result.turnId === turnId) {
+      stopFeedback = { key, confirmed: true, message: 'Response stopped.' };
+    } else {
+      stopFeedback = { key, message: result.message ?? 'Could not confirm that the response stopped.' };
+    }
+  } catch {
+    stopFeedback = { key, message: 'Stop status unknown. Check the current turn before trying again.' };
+  } finally {
+    stopping.delete(key);
+    if (selected?.id === threadId) { updateComposer(); void hydrate(); }
+  }
+};
 $('send').onclick = async () => {
   if ($('send').disabled || !selected) return;
   // Capture the target and exact text before any await or navigation.
   const question = selected.question;
   const expectedTurnId = selected.status.type === 'active' ? selected.latestTurn?.id : undefined;
   const threadId = selected.id, text = $('draft').value, images = [...(attachments.get(threadId) ?? [])];
+  const options = !question && !expectedTurnId ? conversationOptions.get(threadId) : undefined;
   const pending = { id: crypto.randomUUID(), threadId, text, images, imageIds: images.map(image => image.id), state: 'sending', message: 'Sending…' };
-  drafts.set(threadId, text); submissions.set(threadId, pending); persistDrafts(); updateComposer();
+  drafts.set(threadId, text); submissions.set(threadId, pending); rememberLocalMessage(pending, images.length);
+  persistDrafts(); render(); updateComposer();
   try {
     const res = await fetch(`/api/threads/${threadId}/messages`, {
       method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Pocket-Request': '1' },
-      body: JSON.stringify({ text, images: images.map(image => ({ dataUrl: image.dataUrl })), clientSubmissionId: pending.id, ...(question ? { question } : {}), ...(expectedTurnId ? { expectedTurnId } : {}) }),
+      body: JSON.stringify({ text, images: images.map(image => ({ dataUrl: image.dataUrl })), clientSubmissionId: pending.id, ...(question ? { question } : {}), ...(expectedTurnId ? { expectedTurnId } : {}), ...(options && { options }) }),
+      signal: AbortSignal.timeout(60000),
     });
     const result = await res.json();
     if (!res.ok) {
-      pending.state = res.status >= 500 ? 'outcome-unknown' : 'failed';
-      pending.message = result.message ?? 'Send failed';
+      if (!pending.inHistory) {
+        pending.state = res.status >= 500 ? 'outcome-unknown' : 'failed';
+        pending.message = result.message ?? 'Send failed';
+      }
+      if (res.status === 401) showPairing();
     } else if (result.id === pending.id && result.threadId === threadId && typeof result.state === 'string') applySubmission(threadId, result);
     else throw new Error('Invalid submission response');
   } catch {
-    pending.state = 'outcome-unknown'; pending.message = 'Outcome unknown. Check send status; do not resend.';
-  } finally { persistDrafts(); updateComposer(); if (selected?.id === threadId) schedule(); }
+    if (!pending.inHistory) { pending.state = 'outcome-unknown'; pending.message = 'Outcome unknown. Check send status; do not resend.'; }
+  } finally {
+    if (submissions.get(threadId) === pending) updateLocalMessage(pending);
+    persistDrafts(); updateComposer();
+    if (selected?.id === threadId) { render(); schedule(); }
+  }
 };
 $('check-submission').onclick = () => { if (selected) void checkSubmission(selected.id); };
 setInterval(() => { if (document.hidden || !authenticated) return; for (const threadId of submissions.keys()) void checkSubmission(threadId); }, 3000);
@@ -807,6 +1105,7 @@ async function openNewSession(navigate = true) {
   clearTimeout(timer); timer = undefined;
   if (navigate && history.state?.view !== 'new-session') history.pushState({ pocket: navigationSession, view: 'new-session' }, '');
   if (pendingCreation) {
+    newChatOptions = pendingCreation.options;
     $('new-session-directory').value = pendingCreation.directory ?? ''; $('new-session-folder').value = pendingCreation.newDirectoryName ?? ''; $('new-session-text').value = pendingCreation.text ?? '';
     newSessionMode = pendingCreation.newDirectoryName ? 'new' : 'existing'; newSessionChosen = true; newSessionEditor = false; newSessionChoosing = false;
   }
@@ -815,13 +1114,72 @@ async function openNewSession(navigate = true) {
   if (!pendingCreation) await loadNewSessionOptions();
   if ($('app').dataset.view === 'new-session') updateNewSessionForm();
 }
-$('back').onclick = () => {
-  if (backPending) return;
-  if (history.state?.pocket === navigationSession && history.state.view === 'conversation') { backPending = true; history.back(); }
-  else { history.replaceState(listNavigation(), ''); returnToList(); }
+function closeDrawer() {
+  ++openIntent;
+  setDrawerOpen(false);
+  renderThreads();
+  if (compactLayout.matches) $(selected ? 'back' : 'home-menu').focus({ preventScroll: true });
+}
+function openDrawer() {
+  setDrawerOpen(true);
+  renderThreads();
+  $('close-picker').focus({ preventScroll: true });
+  void list();
+}
+$('back').onclick = $('home-menu').onclick = event => {
+  if (event.currentTarget.getAttribute('aria-expanded') === 'true') closeDrawer();
+  else openDrawer();
 };
+$('home-more').onclick = openDrawer;
+$('close-picker').onclick = closeDrawer;
+$('picker-scrim').onclick = closeDrawer;
+compactLayout.addEventListener('change', () => {
+  setDrawerOpen(false);
+  if (authenticated) renderThreads();
+});
+const swipeRegion = $('app');
+let drawerSwipe;
+function finishDrawerSwipe(clientX, clientY) {
+  const start = drawerSwipe;
+  drawerSwipe = undefined;
+  if (!start || start.view !== swipeRegion.dataset.view || start.open !== (swipeRegion.dataset.drawer === 'open')) return;
+  const horizontal = clientX - start.clientX;
+  const vertical = clientY - start.clientY;
+  if (Math.abs(horizontal) < 60 || Math.abs(vertical) > Math.abs(horizontal) * 0.65) return;
+  if (start.open && horizontal < 0) closeDrawer();
+  if (!start.open && horizontal > 0) openDrawer();
+}
+swipeRegion.addEventListener('touchstart', event => {
+  drawerSwipe = undefined;
+  const view = swipeRegion.dataset.view;
+  if (!compactLayout.matches || !authenticated || !['list', 'conversation'].includes(view)
+      || event.touches?.length !== 1 || $('settings').open || $('attachment-preview').open) return;
+  if (event.target instanceof Element && event.target.closest('input, textarea, select, [contenteditable], .code-block, .markdown table, .attachments')) return;
+
+  const { clientX, clientY, identifier } = event.touches[0];
+  const open = swipeRegion.dataset.drawer === 'open';
+  if (!open && clientX > 56) return;
+  drawerSwipe = { clientX, clientY, identifier, open, view };
+}, { passive: true });
+swipeRegion.addEventListener('touchmove', event => {
+  const start = drawerSwipe;
+  if (!start) return;
+  const touch = [...event.touches].find(touch => touch.identifier === start.identifier);
+  if (!touch || !window.getSelection()?.isCollapsed) return;
+  // Thread refreshes can replace the touched row and cancel the rest of the
+  // gesture. Finish as soon as its direction is clear so the drawer stays
+  // responsive while touchend remains the fallback for uninterrupted input.
+  if (Math.abs(touch.clientX - start.clientX) >= 60) finishDrawerSwipe(touch.clientX, touch.clientY);
+}, { passive: true });
+swipeRegion.addEventListener('touchend', event => {
+  const start = drawerSwipe;
+  if (!start) return;
+  const end = [...event.changedTouches].find(touch => touch.identifier === start.identifier);
+  if (!end || !window.getSelection()?.isCollapsed) return;
+  finishDrawerSwipe(end.clientX, end.clientY);
+}, { passive: true });
+swipeRegion.addEventListener('touchcancel', () => { drawerSwipe = undefined; }, { passive: true });
 window.addEventListener('popstate', event => {
-  backPending = false;
   if (!authenticated) { history.replaceState(listNavigation(), ''); showPairing(); return; }
   const state = event.state;
   if (state?.pocket === navigationSession && state.view === 'new-session') { void openNewSession(false); return; }
@@ -831,7 +1189,53 @@ window.addEventListener('popstate', event => {
   }
   history.replaceState(listNavigation(), ''); returnToList();
 });
-$('new-chat').onclick = () => { void openNewSession(); };
+for (const id of ['new-chat', 'recent-new', 'welcome-new', 'mobile-new-chat', 'picker-projects']) {
+  $(id).onclick = () => { void openNewSession(); };
+}
+$('home-search').onclick = () => {
+  if ($('app').dataset.homeSearch === 'open') {
+    $('filter').value = '';
+    if (pickerScope === 'all') setPickerScope('loaded');
+    else setPickerQuery('');
+    setHomeSearch(false);
+  } else {
+    setHomeSearch(true);
+    $('filter').focus();
+  }
+};
+$('picker-search').onclick = () => {
+  setDrawerSearch(true);
+  $('filter').focus();
+};
+$('picker-library').onclick = () => {
+  setDrawerSearch(true);
+  setPickerScope('all');
+  $('filter').focus();
+};
+$('picker-home').onclick = () => {
+  if (!selected) closeDrawer();
+  else goToWorkspace();
+};
+$('home-chat-text').oninput = () => {
+  $('home-chat-next').disabled = !$('home-chat-text').value.trim();
+};
+function openHomeDraft(project) {
+  if (pendingCreation && ['creating', 'outcome-unknown'].includes(pendingCreation.state)) {
+    void openNewSession();
+    return;
+  }
+  const input = $('home-chat-text');
+  if (input.value.trim()) {
+    $('new-session-text').value = input.value;
+    persistNewChatDraft();
+    input.value = '';
+    $('home-chat-next').disabled = true;
+  }
+  void openNewSession();
+  if (project) chooseNewSession(project);
+}
+$('home-projects').onclick = $('composer-projects').onclick = () => openHomeDraft();
+$('home-chat').onsubmit = event => { event.preventDefault(); openHomeDraft(); };
 $('new-session-form').onsubmit = event => { void startNewSession(event); };
 $('new-session-create-folder').onclick = () => chooseNewSession(newSessionParent, 'new', true);
 $('new-session-other-folder').onclick = () => chooseNewSession('', 'existing', true);
@@ -867,11 +1271,23 @@ $('new-content').onclick = () => { followLatest = true; scrollToLatest(); settle
 document.addEventListener('visibilitychange', () => { if (document.hidden) { ++epoch; source?.close(); ready = false; updateComposer(); } else void bootstrap(); });
 window.addEventListener('pageshow', event => { if (event.persisted) void bootstrap(); });
 window.addEventListener('pagehide', () => source?.close());
-setInterval(() => { if (!document.hidden) void status(); }, 5000);
+let checkingConnection = false;
+async function recoverConnection() {
+  if (document.hidden || !authenticated || checkingConnection) return;
+  checkingConnection = true;
+  try {
+    await status();
+    if (document.hidden || !authenticated || !connected || !selected) return;
+    if (!source || source.readyState === EventSource.CLOSED) connectEvents();
+    if (!busy && Date.now() - lastHistoryRead >= 8000) await hydrate();
+  } finally { checkingConnection = false; }
+}
+setInterval(recoverConnection, 5000);
+window.addEventListener('online', recoverConnection);
 
 let refreshingActivity = false;
 setInterval(async () => {
-  if (!authenticated || !connected || document.hidden || refreshingActivity || pickerLoading || (selected && innerWidth <= 800)) return;
+  if (!authenticated || !connected || document.hidden || refreshingActivity || pickerLoading || (selected && compactLayout.matches && $('app').dataset.drawer !== 'open')) return;
   const generation = pickerGeneration, receiptRevision = readReceiptRevision;
   refreshingActivity = true;
   try {
@@ -889,33 +1305,48 @@ setInterval(async () => {
 }, 5000);
 
 
-function showPairing() {
+function showPairing(unpair = false) {
+  setComputerControlPaired(false);
   ++creationEpoch;
   $('new-session').hidden = true;
   $('new-session-form').reset(); newSessionChosen = false; newSessionMode = 'existing'; newSessionEditor = false; newSessionChoosing = true;
-  try { localStorage.removeItem(newChatDraftKey); } catch {}
+  if (unpair) {
+    try { localStorage.removeItem(newChatDraftKey); } catch {}
+  }
   if ($('attachment-preview').open) $('attachment-preview').close();
   readReceipts.clear(); try { localStorage.removeItem(readReceiptKey); } catch {}
-  navigationThreads.clear(); backPending = false; history.replaceState(listNavigation(), '');
+  navigationThreads.clear(); history.replaceState(listNavigation(), '');
+  models = undefined; modelRefreshAt = 0; canConfigureTurns = false;
+  $('pair-android').hidden = true;
+  if ($('android-pairing').open) $('android-pairing').close();
   authenticated = false; connected = false; ready = false; ++epoch; source?.close(); selected = undefined;
-  clearTimeout(timer); timer = undefined; threads = []; items.clear(); drafts.clear(); submissions.clear();
-  try { localStorage.removeItem(draftStorageKey); } catch {}
-  try { sessionStorage.removeItem(draftStorageKey); } catch {}
+  clearTimeout(timer); timer = undefined; threads = []; items.clear();
+  if (unpair) {
+    drafts.clear(); submissions.clear(); localMessages.clear();
+    conversationOptions.clear(); newChatOptions = undefined;
+    try { localStorage.removeItem(draftStorageKey); } catch {}
+    try { sessionStorage.removeItem(draftStorageKey); } catch {}
+    pendingCreation = undefined; persistPendingCreation();
+    void purgeSavedImages().catch(() => {});
+  }
   clearTimeout(pickerTimer); ++pickerGeneration; ++openIntent; pickerLoading = false; $('filter').value = '';
-  attachments.clear(); attachmentRestore = undefined; void purgeSavedImages().catch(() => {}); canAttachImages = false; canBrowseHistory = false; pickerScope = 'loaded'; pickerCursor = null; pickerQuery = ''; opening.clear(); preparationEpoch++;
-  pendingCreation = undefined; persistPendingCreation();
-  $('draft').value = ''; $('threads').replaceChildren(); $('transcript').replaceChildren(); $('scope-all').hidden = true; $('scope-loaded').setAttribute('aria-pressed', 'true'); $('scope-all').setAttribute('aria-pressed', 'false');
+  attachments.clear(); attachmentRestore = undefined; canAttachImages = false; canBrowseHistory = false; pickerScope = 'loaded'; pickerCursor = null; pickerQuery = ''; opening.clear(); preparationEpoch++;
+  $('draft').value = ''; $('home-chat-text').value = ''; $('threads').replaceChildren();
+  $('home-project-rows').replaceChildren(); delete $('home-project-rows').dataset.paths;
+  expandedProjects.clear(); $('home-chat-next').disabled = true; $('transcript').replaceChildren(); $('scope-all').hidden = true; $('scope-loaded').setAttribute('aria-pressed', 'true'); $('scope-all').setAttribute('aria-pressed', 'false');
   $('attachments').replaceChildren(); $('attachments').hidden = true;
   $('title').textContent = ''; $('project').textContent = ''; $('submission-status').textContent = '';
-  $('conversation').hidden = true; $('picker').hidden = true; $('pairing').hidden = false; $('logout').hidden = true;
+  $('conversation').hidden = true; $('picker').hidden = true; $('pairing').hidden = false;
+  setSettingsPaired(false);
   setConnection('unpaired'); setView('pairing'); $('settings').open = false; updateComposer();
 }
 async function bootstrap() {
   try {
     const session = await api('/api/session');
     if (!session.authenticated) { showPairing(); return; }
-    authenticated = true; $('pairing').hidden = true; $('logout').hidden = false;
-    $('access-note').textContent = 'Paired device';
+    authenticated = true; $('pairing').hidden = true;
+    setSettingsPaired(true);
+    setComputerControlPaired(true);
     await restoreImages();
     if (!authenticated) return;
     for (const record of await api('/api/submissions')) {
@@ -931,9 +1362,86 @@ async function bootstrap() {
     await reconcileNewSession();
     if (!authenticated) return;
     if ($('app').dataset.view === 'new-session') { await openNewSession(false); await list(); }
-    else if (selected) select(selected); else { $('picker').hidden = false; setView('list'); await list(); }
+    else if (selected) { if (!document.hidden) { connectEvents(); void hydrate(); } }
+    else {
+      $('picker').hidden = false;
+      if ($('app').dataset.view !== 'list') setView('list');
+      await list();
+    }
   } catch (err) { error(err); }
 }
+const androidPairing = $('android-pairing');
+const pairingAddress = $('android-pairing-address');
+const pairingQR = $('android-pairing-qr');
+const pairingCode = $('android-pairing-code');
+const pairingMessage = $('android-pairing-message');
+const pairingRefresh = $('android-pairing-refresh');
+let pairingRequest, pairingExpiry;
+
+function clearAndroidCode(message = '') {
+  clearTimeout(pairingExpiry);
+  pairingQR.hidden = true;
+  pairingQR.removeAttribute('src');
+  pairingCode.hidden = true;
+  pairingCode.textContent = '';
+  pairingMessage.textContent = message;
+}
+
+async function generateAndroidCode() {
+  if (!androidPairing.open || !pairingAddress.value) return;
+  pairingRequest?.abort();
+  const request = pairingRequest = new AbortController();
+  clearAndroidCode('Generating a one-time code…');
+  pairingRefresh.disabled = true;
+  try {
+    const response = await fetch('/api/pairing/android', {
+      method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Pocket-Request': '1' },
+      body: JSON.stringify({ address: pairingAddress.value }), signal: request.signal,
+    });
+    if (response.status === 401) { showPairing(); return; }
+    const result = await response.json();
+    if (!response.ok) throw new Error(result.message || 'Could not generate a pairing code.');
+    if (request.signal.aborted || !androidPairing.open) return;
+    pairingQR.src = result.image;
+    pairingQR.hidden = false;
+    pairingCode.textContent = result.code;
+    pairingCode.hidden = false;
+    pairingMessage.textContent = 'One use, expires in 10 minutes.';
+    pairingExpiry = setTimeout(() => clearAndroidCode('Code expired. Generate a new one to pair.'), Math.max(0, result.expiresAt - Date.now()));
+  } catch (err) {
+    if (!request.signal.aborted) clearAndroidCode(err.message);
+  } finally {
+    if (pairingRequest === request) pairingRefresh.disabled = false;
+  }
+}
+
+$('pair-android').onclick = async () => {
+  $('settings').open = false;
+  clearAndroidCode('Loading server addresses…');
+  pairingAddress.replaceChildren();
+  pairingRefresh.hidden = true;
+  androidPairing.showModal();
+  pairingRequest?.abort();
+  const request = pairingRequest = new AbortController();
+  try {
+    const { addresses } = await api('/api/pairing/android', request.signal);
+    if (request.signal.aborted || !androidPairing.open) return;
+    pairingAddress.replaceChildren(...addresses.map(address => new Option(address, address)));
+    if (!addresses.length) { clearAndroidCode('No Android address is configured on this server.'); return; }
+    pairingAddress.value = addresses.find(address => new URL(address).hostname === location.hostname) ?? addresses[0];
+    pairingRefresh.hidden = false;
+    await generateAndroidCode();
+  } catch (err) {
+    if (!request.signal.aborted) clearAndroidCode(err.message);
+  }
+};
+pairingAddress.onchange = generateAndroidCode;
+pairingRefresh.onclick = generateAndroidCode;
+androidPairing.addEventListener('close', () => {
+  pairingRequest?.abort();
+  clearAndroidCode();
+});
+
 $('pair-form').onsubmit = async event => {
   event.preventDefault(); const button = event.submitter; button.disabled = true;
   try {
@@ -947,7 +1455,7 @@ $('logout').onclick = async () => {
   try {
     const response = await fetch('/api/logout', { method: 'POST', headers: { 'Content-Type': 'application/json', 'X-Pocket-Request': '1' }, body: '{}' });
     if (!response.ok) throw new Error('Could not unpair. Check your connection and try again.');
-    showPairing();
+    showPairing(true);
   } catch (err) { error(err); }
 };
 
@@ -1001,7 +1509,10 @@ function scheduleViewport() {
 }
 window.visualViewport?.addEventListener('resize', scheduleViewport);
 window.visualViewport?.addEventListener('scroll', scheduleViewport);
-window.addEventListener('resize', scheduleViewport);
+window.addEventListener('resize', () => {
+  if (selected) resizeDraft();
+  scheduleViewport();
+});
 window.addEventListener('pageshow', scheduleViewport);
 document.addEventListener('visibilitychange', () => { if (!document.hidden) scheduleViewport(); });
 window.addEventListener('scroll', scheduleViewport, { passive: true });
@@ -1035,17 +1546,40 @@ const transcriptObserver = new ResizeObserver(() => { restoreReaderAnchor(); set
 transcriptObserver.observe($('transcript'));
 transcriptObserver.observe(scroller);
 scroller.addEventListener('load', () => { restoreReaderAnchor(); settleBottom(); }, true);
-// An outside tap dismisses the menu before underlying controls can act.
+// Close the menu on its first outside touch. Preventing only the click leaves the
+// expanded panel above the next attempt and it continues to intercept the gesture.
+let dismissSettingsClick = false;
 document.addEventListener('pointerdown', event => {
-  if ($('settings').open && !$('settings').contains(event.target)) event.preventDefault();
+  if ($('settings').open && !$('settings').contains(event.target)) {
+    $('settings').open = false;
+    dismissSettingsClick = true;
+    event.preventDefault();
+  }
 }, true);
 document.addEventListener('click', event => {
+  if (dismissSettingsClick) {
+    dismissSettingsClick = false;
+    event.preventDefault(); event.stopImmediatePropagation();
+    return;
+  }
   if (!$('settings').open || $('settings').contains(event.target)) return;
   $('settings').open = false;
   event.preventDefault(); event.stopImmediatePropagation();
 }, true);
-document.addEventListener('keydown', event => { if (event.key === 'Escape') $('settings').open = false; });
+document.addEventListener('keydown', event => {
+  if (event.key !== 'Escape') return;
+  if ($('settings').open) $('settings').open = false;
+  else if ($('app').dataset.drawer === 'open') closeDrawer();
+});
 
-$('home').onclick = event => { if (!authenticated) return; event.preventDefault(); $('back').click(); };
+function goToWorkspace() {
+  if (history.state?.pocket === navigationSession && history.state.view === 'conversation') history.back();
+  else returnToList();
+}
+$('home').onclick = event => {
+  if (!authenticated) return;
+  event.preventDefault();
+  goToWorkspace();
+};
 const composerObserver = new ResizeObserver(() => { const height = document.querySelector('.composer').getBoundingClientRect().height; $('conversation').style.setProperty('--composer-height', `${height}px`); });
 composerObserver.observe(document.querySelector('.composer'));
