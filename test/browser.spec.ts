@@ -113,13 +113,8 @@ test('unknown send survives reload, foreground return and offline reconnect with
   await page.getByRole('button', { name: 'Pair this device', exact: true }).click();
   await page.getByRole('button', { name: /Scratch conversation/ }).click();
   await expect(page.locator('#activity')).toHaveText('idle');
-  await request.get('http://127.0.0.1:44319/timeout');
+  await request.get('http://127.0.0.1:44319/timeout-unobserved');
   const before = await (await request.get('http://127.0.0.1:44319/counts')).json();
-  await page.route('**/messages', async route => {
-    const response = await route.fetch();
-    await request.get('http://127.0.0.1:44319/forget-items');
-    await route.fulfill({ response });
-  });
   await page.getByLabel('Message', { exact: true }).fill('uncertain message');
   await page.getByRole('button', { name: 'Send', exact: true }).click();
   await expect(page.locator('#submission-status')).toContainText('Outcome unknown');
@@ -307,7 +302,7 @@ test('a visible phone catches up after a missed desktop notice and a failed fore
   await page.route('**/api/threads/thread-1/history', route => route.fulfill({
     json: { thread, data: [{ turnId: 'turn', item: { type: 'agentMessage', id: 'reply', text: message } }], nextCursor: null },
   }));
-  await page.route('**/api/session', route => {
+  await page.route('**/api/status', route => {
     if (rejectForeground) { rejected = true; return route.abort(); }
     return route.continue();
   });

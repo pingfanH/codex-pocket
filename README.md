@@ -21,7 +21,10 @@ been selected. The backend uses `git` and `rg` from PATH for workspace operation
 to the path of the Lunel PTY helper to enable interactive terminals.
 
 The workspace routes use the Android pairing and run under the Pocket service
-account. Pair only devices you trust to operate the host. Shell sessions belong
+account. Paired devices can browse and open files outside the project using
+absolute or parent-relative paths, subject to the host account's permissions.
+File changes and recursive search through the file API stay within the project.
+Pair only devices you trust to operate the host. Shell sessions belong
 to the pairing that created them and end when it is revoked.
 
 Features include paired private access, loaded and saved CLI conversation browsing,

@@ -1,6 +1,7 @@
-import { test } from 'node:test';
+import { test, type TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { once } from 'node:events';
+import { setImmediate as nextTick, setTimeout as delay } from 'node:timers/promises';
 import { mockDaemon } from './mock.js';
 import { Transport } from '../src/daemon/transport.js';
 import { DaemonAdapter } from '../src/daemon/adapter.js';
@@ -23,6 +24,290 @@ test('explicit loaded attach is shared; history is bounded; browser release neve
   await assert.rejects(adapter.attach('unloaded'), /already loaded/);
   assert.equal(mock.calls.filter(c => c.method === 'thread/resume').length, 1);
 });
+const compactFailure = 'Error running remote compact task: stream disconnected before completion: SOCKS5 upstream closed before response headers';
+
+const socksFailure = { message: 'stream disconnected before completion: Upstream stream terminated unexpectedly: SOCKS5 socket ended before the expected bytes arrived' };
+const rateLimitFailure = { message: 'HTTP 429: too many requests', codexErrorInfo: 'rateLimitExceeded' };
+
+async function setupRetry(t: TestContext, timeout?: number) {
+  const { adapter, mock } = await setup(t, timeout);
+  const id = 'thread-1';
+  const turn = { id: 'original-turn', status: 'inProgress' };
+  mock.status('active');
+  mock.historyFixture({ turns: [turn], entries: [] });
+  await adapter.attach(id);
+  const notify = async (method: string, params: object) => {
+    const observed = once(adapter, 'event');
+    mock.notice({ method, params: { threadId: id, ...params } });
+    await observed;
+  };
+  const writes = () => mock.calls.filter(call => ['turn/start', 'turn/steer'].includes(call.method));
+  const finish = async (error: { message: string; codexErrorInfo?: string } = socksFailure) => {
+    const failed = { ...turn, status: 'failed', error };
+    mock.status('systemError');
+    mock.historyFixture({ turns: [failed], entries: [] });
+    await notify('turn/completed', { turn: failed });
+    return failed;
+  };
+  const waitFor = async (predicate: () => boolean) => {
+    for (let i = 0; i < 80 && !predicate(); i++) await delay(10);
+    assert.ok(predicate(), 'expected daemon activity did not occur');
+  };
+  return { adapter, mock, id, turn, notify, writes, finish, waitFor };
+}
+
+test('429 retry progress is visible even with continuous mode off and clears on recovery', async t => {
+  const { adapter, id, turn, notify, writes, mock } = await setupRetry(t);
+  const begin = Date.now();
+  await notify('error', { turnId: turn.id, error: { message: 'HTTP 429: retrying in 217s (attempt 1/4)' }, willRetry: true });
+  const page = await adapter.history(id);
+  const retry = page.activeRateLimitRetry;
+  assert.equal(page.continuousMode, false);
+  assert.ok(retry?.retryAtMs && retry.retryAtMs >= begin + 217_000 && retry.retryAtMs <= Date.now() + 217_000);
+  assert.deepEqual({ ...retry, retryAtMs: undefined }, { turnId: turn.id, phase: 'attempt', attempt: 1, maxAttempts: 4, retryAtMs: undefined });
+  assert.deepEqual(page.data, []);
+  await adapter.setContinuousMode(id, true, () => true);
+  await notify('error', { turnId: turn.id, error: { message: 'HTTP 429: cooldown 120s (cycle 1/2)' }, willRetry: true });
+  assert.equal((await adapter.history(id)).activeRateLimitRetry?.phase, 'cooldown');
+  assert.equal(writes().length, 0);
+  await notify('item/agentMessage/delta', { turnId: turn.id, itemId: 'reply', delta: 'Recovered' });
+  assert.equal((await adapter.history(id)).activeRateLimitRetry, undefined);
+  const completed = { ...turn, status: 'completed' };
+  mock.status('idle');
+  mock.historyFixture({ turns: [completed], entries: [] });
+  await notify('turn/completed', { turn: completed });
+  await nextTick();
+  assert.equal(writes().length, 0);
+});
+
+for (const [label, error] of [['SOCKS5', socksFailure], ['429', rateLimitFailure]] as const) {
+  test(`continuous mode sends one literal retry after a final ${label} failure`, async t => {
+    const { adapter, id, turn, notify, writes, finish, waitFor } = await setupRetry(t);
+    await adapter.setContinuousMode(id, true, () => true);
+    await notify('error', { turnId: turn.id, error, willRetry: false });
+    await nextTick();
+    assert.equal(writes().length, 0, 'an error alone does not finish the turn');
+    const failed = await finish(error);
+    await notify('turn/completed', { turn: failed });
+    await waitFor(() => writes().length > 0);
+    assert.equal(writes().length, 1);
+    assert.equal(writes()[0].method, 'turn/start');
+    assert.equal(writes()[0].params.threadId, id);
+    assert.deepEqual(writes()[0].params.input, [{ type: 'text', text: 'retry', text_elements: [] }]);
+  });
+}
+
+test('continuous mode waits for delayed history after a failed completion', async t => {
+  const { adapter, mock, id, turn, notify, writes, waitFor } = await setupRetry(t);
+  await adapter.setContinuousMode(id, true, () => true);
+  const failed = { ...turn, status: 'failed', error: socksFailure };
+  const older = { id: 'preceding-turn', status: 'completed' };
+  const reads = () => mock.calls.filter(call => call.method === 'thread/turns/list').length;
+  const previous = reads();
+  mock.failTurnHistoryReads(1);
+  mock.historyFixture({ turns: [older], entries: [] });
+  await notify('turn/completed', { turn: failed });
+  await waitFor(() => reads() >= previous + 2);
+  mock.status('systemError');
+  mock.historyFixture({ turns: [{ ...turn, status: 'interrupted' }, older], entries: [] });
+  await waitFor(() => reads() >= previous + 3);
+  assert.equal(writes().length, 0);
+  mock.historyFixture({ turns: [failed, older], entries: [] });
+  await waitFor(() => writes().length === 1);
+  assert.equal(writes()[0].method, 'turn/start');
+  assert.equal(writes()[0].params.input[0].text, 'retry');
+});
+
+test('two successive failures each get one retry even if a completion notice is missing', async t => {
+  const { adapter, mock, id, notify, writes, waitFor } = await setupRetry(t);
+  mock.status('idle');
+  mock.historyFixture({ turns: [], entries: [] });
+  mock.turnMode('hold');
+  await adapter.setContinuousMode(id, true, () => true);
+  const first = await adapter.send(id, 'first input', 'first-input');
+  assert.equal(first.state, 'accepted');
+  await notify('error', { turnId: first.turnId, error: socksFailure, willRetry: false });
+  assert.equal(writes().length, 1);
+  const failed = { id: first.turnId!, status: 'failed', error: socksFailure };
+  mock.status('systemError');
+  mock.historyFixture({ turns: [failed], entries: [] });
+  await waitFor(() => adapter.outstanding().some(record => record.turnId === 'sent-2' && record.state === 'accepted'));
+  await notify('turn/completed', { turn: failed }); // Delayed duplicate after a new turn has started.
+  const second = { id: 'sent-2', status: 'failed', error: rateLimitFailure };
+  await notify('error', { turnId: second.id, error: rateLimitFailure, willRetry: true });
+  assert.equal(writes().length, 2);
+  mock.status('systemError');
+  mock.historyFixture({ turns: [second, failed], entries: [] });
+  await notify('turn/completed', { turn: second });
+  await waitFor(() => writes().length === 3);
+  assert.deepEqual(writes().map(call => [call.method, call.params.threadId, call.params.input[0].text]), [
+    ['turn/start', id, 'first input'], ['turn/start', id, 'retry'], ['turn/start', id, 'retry'],
+  ]);
+});
+
+test('continuous mode suppresses automatic writes when the user or a newer turn takes over', async t => {
+  for (const reason of ['disabled', 'unpaired', 'stopped', 'newer turn', 'pending question', 'non-retryable', 'unknown previous write']) {
+    await t.test(reason, async t => {
+      const { adapter, mock, id, turn, notify, writes, finish } = await setupRetry(t, reason === 'unknown previous write' ? 100 : undefined);
+      let paired = true;
+      let writeCount = 0;
+      if (reason === 'unknown previous write') {
+        // Simulate an earlier manual write whose acceptance could not be verified.
+        mock.status('idle');
+        mock.historyFixture({ turns: [], entries: [] });
+        mock.turnMode('timeout-unobserved');
+        assert.equal((await adapter.send(id, 'previous input', 'previous-input')).state, 'outcome-unknown');
+        writeCount = 1;
+      }
+      await adapter.setContinuousMode(id, true, () => paired);
+      if (reason === 'disabled') await adapter.setContinuousMode(id, false, () => paired);
+      if (reason === 'unpaired') paired = false;
+      if (reason === 'stopped') await adapter.interrupt(id, turn.id);
+      if (reason === 'newer turn') {
+        const newer = { id: 'newer-turn', status: 'inProgress' };
+        mock.status('idle');
+        mock.historyFixture({ turns: [{ ...newer, status: 'completed' }, { ...turn, status: 'failed' }], entries: [] });
+        // No start notice yet: the latest persisted header must still win.
+        await notify('turn/completed', { turn: { ...turn, status: 'failed', error: socksFailure } });
+      } else if (reason === 'pending question') {
+        const failed = { ...turn, status: 'failed', error: socksFailure };
+        mock.status('systemError');
+        mock.historyFixture({ turns: [failed], entries: [{ turnId: turn.id, item: { id: 'question', type: 'agentMessage', delivery: 'async', questions: [{ title: 'What next?' }] } }] });
+        await notify('turn/completed', { turn: failed });
+      } else await finish(reason === 'non-retryable' ? { message: 'Unauthorized', codexErrorInfo: 'unauthorized' } : undefined);
+      await nextTick();
+      // Allow the scheduled retry to perform its daemon reads before checking.
+      await adapter.history(id);
+      assert.equal(writes().length, writeCount);
+    });
+  }
+});
+
+test('an automatic retry with unknown outcome disables the mode and is not replayed', async t => {
+  const { adapter, mock, id, notify, writes, finish, waitFor } = await setupRetry(t, 100);
+  await adapter.setContinuousMode(id, true, () => true);
+  mock.turnMode('timeout-unobserved');
+  const failed = await finish();
+  await waitFor(() => adapter.outstanding().some(record => record.state === 'outcome-unknown'));
+  await notify('turn/completed', { turn: failed });
+  const pending = adapter.outstanding()[0];
+  assert.equal((await adapter.submission(pending.id)).state, 'outcome-unknown');
+  assert.equal((await adapter.history(id)).continuousMode, false);
+  assert.equal(writes().length, 1);
+});
+
+test('compaction stays active during retries and a final error is visible before history commits', async t => {
+  const { adapter, mock } = await setup(t);
+  const id = 'thread-1';
+  const running = { id: 'compact-turn', status: 'inProgress' };
+  const completed = { id: 'recovery-turn', status: 'completed' };
+  const error = { message: compactFailure };
+  const failed = { ...running, status: 'failed', error };
+  const failureEntry = { turnId: running.id, item: { id: 'pocket:turn-failure', type: 'turnFailure', status: 'failed', text: compactFailure } };
+  mock.status('active');
+  mock.historyFixture({ turns: [running], entries: [] });
+  await adapter.attach(id);
+  const notify = async (method: string, params: object) => {
+    const observed = once(adapter, 'event');
+    mock.notice({ method, params: { threadId: id, ...params } });
+    await observed;
+  };
+  await notify('item/started', { turnId: running.id, item: { id: 'compaction', type: 'contextCompaction' }, startedAtMs: 100 });
+  const compacting = await adapter.history(id);
+  assert.deepEqual(compacting.activeCompaction, { turnId: running.id, itemId: 'compaction', startedAtMs: 100 });
+  assert.deepEqual(compacting.data, []);
+  await notify('error', { turnId: running.id, error, willRetry: true });
+  assert.ok((await adapter.history(id)).activeCompaction);
+  assert.equal((await adapter.list()).find(thread => thread.id === id)?.latestTurn?.status, 'inProgress');
+
+  await notify('error', { turnId: running.id, error, willRetry: false });
+  const finished = await adapter.history(id);
+  assert.equal(finished.activeCompaction, undefined);
+  assert.deepEqual(finished.data, [failureEntry]);
+  assert.equal((await adapter.list()).find(thread => thread.id === id)?.latestTurn?.status, 'failed');
+  assert.equal((await adapter.saved()).data.find(thread => thread.id === id)?.latestTurn?.status, 'failed');
+
+  await notify('turn/completed', { turn: { ...failed, error: undefined } });
+  assert.deepEqual((await adapter.history(id)).data, [failureEntry]);
+  const reply = { turnId: completed.id, item: { id: 'reply', type: 'agentMessage', text: 'Recovered' } };
+  mock.historyFixture({ turns: [completed, failed], entries: [reply] });
+  await notify('turn/completed', { turn: completed });
+  assert.equal((await adapter.list()).find(thread => thread.id === id)?.latestTurn?.status, 'completed');
+  assert.deepEqual((await adapter.history(id)).data, [failureEntry, reply]);
+});
+
+test('a desktop interruption appears before commit and survives the start of another turn', async t => {
+  const { adapter, mock } = await setup(t);
+  const id = 'thread-1';
+  const running = { id: 'desktop-turn', status: 'inProgress' };
+  const next = { id: 'next-turn', status: 'inProgress' };
+  const stopped = { ...running, status: 'interrupted' };
+  const marker = { turnId: stopped.id, item: { id: 'pocket:turn-stopped', type: 'turnStopped', status: 'interrupted' } };
+  mock.status('active');
+  mock.historyFixture({ turns: [running], entries: [] });
+  await adapter.interrupt(id, running.id);
+  const accepted = await adapter.history(id);
+  assert.equal(accepted.thread.latestTurn?.status, 'inProgress');
+  assert.deepEqual(accepted.data, []);
+  const completed = once(adapter, 'event');
+  mock.notice({ method: 'turn/completed', params: { threadId: id, turn: stopped } });
+  await completed;
+  assert.deepEqual((await adapter.history(id)).data, [marker]);
+  assert.equal((await adapter.read(id)).latestTurn?.status, 'interrupted');
+
+  mock.historyFixture({ turns: [next, running], entries: [] });
+  const started = once(adapter, 'event');
+  mock.notice({ method: 'turn/started', params: { threadId: id, turn: next } });
+  await started;
+  await assert.rejects(adapter.interrupt(id, running.id), { code: 'conflict' });
+  assert.equal(mock.calls.filter(call => call.method === 'turn/interrupt').length, 1);
+  const continued = await adapter.history(id);
+  assert.deepEqual(continued.thread.latestTurn, next);
+  assert.deepEqual(continued.data, [marker]);
+  mock.historyFixture({ turns: [next, stopped], entries: [] });
+  mock.disconnect();
+  const reconnected = new DaemonAdapter(new Transport(mock.socket));
+  t.after(() => reconnected.close());
+  await reconnected.transport.connect();
+  assert.deepEqual((await reconnected.history(id)).data, [marker]);
+});
+
+test('reopening and paging stored history keeps outcomes in order, even for empty and split turns', async t => {
+  const { adapter, mock } = await setup(t);
+  const id = 'thread-1';
+  const failure = (id: string, message: string) => ({ id, status: 'failed', error: { message } });
+  const entry = (turnId: string, id: string) => ({ turnId, item: { id, type: 'agentMessage', text: id } });
+  const oldest = entry('oldest', 'first-reply');
+  const empty = failure('empty', '  a stored failure with no items\n' + 'x'.repeat(2200) + '\n');
+  const split = failure('split', compactFailure);
+  const stopped = { id: 'stopped', status: 'interrupted' };
+  const stopEntry = { turnId: stopped.id, item: { id: 'pocket:turn-stopped', type: 'turnStopped', status: 'interrupted' } };
+  const splitItems = Array.from({ length: 60 }, (_, i) => entry(split.id, 'split-' + i));
+  const recent = entry('recent', 'last-reply');
+  const headerOnly = Array.from({ length: 105 }, (_, i) => ({ id: 'completed-' + i, status: 'completed' }));
+  mock.historyFixture({
+    entries: [oldest, ...splitItems, recent],
+    turns: [{ id: recent.turnId, status: 'completed' }, empty, ...headerOnly, split, stopped, { id: oldest.turnId, status: 'completed' }],
+  });
+  const head = await adapter.history(id);
+  assert.equal(head.thread.latestTurn?.id, recent.turnId);
+  assert.ok(head.nextCursor?.startsWith('pocket:'));
+  assert.deepEqual(head.data.slice(-3).map(e => [e.turnId, e.item.text]), [[split.id, compactFailure], [empty.id, empty.error.message], [recent.turnId, recent.item.text]]);
+  const older = await adapter.history(id, head.nextCursor!);
+  assert.equal(older.nextCursor, null);
+  assert.deepEqual(older.data, [oldest, stopEntry, ...splitItems.slice(0, 11)]);
+  const [itemsCursor, boundary] = JSON.parse(Buffer.from(head.nextCursor!.slice(7), 'base64url').toString('utf8'));
+  const staleCheckpoint = 'pocket:' + Buffer.from(JSON.stringify([itemsCursor, boundary, '9999'])).toString('base64url');
+  assert.deepEqual((await adapter.history(id, staleCheckpoint)).data, older.data);
+  const legacy = await adapter.history(id, '50');
+  assert.equal(legacy.data.filter(e => e.item.type === 'turnFailure').length, 1);
+  assert.equal(legacy.data.at(-1)?.item.text, compactFailure);
+  const reopened = new DaemonAdapter(new Transport(mock.socket));
+  t.after(() => reopened.close());
+  await reopened.transport.connect();
+  assert.deepEqual((await reopened.history(id)).data, head.data);
+});
+
 test('generated-image history larger than 2 MiB loads without dropping concurrent reads or leaking embedded bytes', async t => {
   const { adapter, transport, mock } = await setup(t, 1000);
   mock.entries([

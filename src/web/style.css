@@ -137,6 +137,7 @@ svg {
   line-height: 1.25;
 }
 #activity[data-state="blocked"] { color: var(--warning); }
+#activity[data-state="failed"] { color: var(--error); }
 .working-dots { display: flex; align-items: center; justify-content: center; gap: 4px; height: 30px; min-width: 38px; }
 .working-dots > span { width: 5px; height: 5px; border-radius: 50%; background: var(--working); animation: pocket-dot 1.3s ease-in-out infinite; opacity: .45; }
 .working-dots > span:nth-child(2) { animation-delay: .15s; }
@@ -323,6 +324,7 @@ svg {
 .thread time { white-space: nowrap; }
 .thread-state { width: 7px; height: 7px; flex: none; border-radius: 50%; background: var(--working); }
 .thread-state.blocked { background: var(--warning); }
+.thread-state.failed { background: var(--error); }
 .thread-state.unread { background: #37a878; box-shadow: 0 0 0 2px color-mix(in srgb, #37a878 20%, transparent); }
 .list-empty { color: var(--muted); padding: 12px 9px; font-size: 13px; }
 #more-threads, #home-more { margin: 6px 0; min-height: 38px; flex: none; border: 1px solid var(--border); border-radius: 9px; background: var(--background); color: var(--blue); }
@@ -365,6 +367,10 @@ svg {
 .copy-button:hover, .copy-button:focus-visible { background: var(--hover); opacity: 1; }
 .copy-button svg { width: 16px; height: 16px; }
 .message.activity { width: 100%; color: var(--muted); font-size: 12px; }
+.message:is(.turn-failure, .turn-stopped) { width: 100%; padding: 8px 12px; border-left: 2px solid currentColor; font-size: 13px; }
+.message.turn-failure { color: var(--error); }
+.message.turn-stopped { color: var(--muted); }
+.turn-failure p { margin: 4px 0 0; white-space: pre-wrap; overflow-wrap: anywhere; }
 .activity-items { display: grid; gap: 6px; margin-top: 8px; }
 .activity-items > details { padding: 4px 8px; border-left: 1px solid var(--border); }
 .message.activity summary { cursor: pointer; overflow-wrap: anywhere; }
@@ -531,7 +537,6 @@ svg {
   .chat-header #activity { max-width: 9ch; }
   .shell[data-view="conversation"] #connection[data-state="connected"] { display: none; }
   .shell[data-view="conversation"] .app-controls { margin-left: 2px; gap: 0; }
-  .shell[data-view="conversation"] #connection { font-size: 0; gap: 0; }
   .shell[data-view="conversation"] #connection:not([data-state="connected"])::before { margin: 0 2px; }
   #back { display: grid; }
   #title { font-size: 14px; }

@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
+import { mockOpenEventSource } from './open-event-source.js';
 
 const thread = {
   id: 'new-thread', name: 'New project chat', preview: 'First message', cwd: '/home/test/dev/new-project',
@@ -14,7 +15,7 @@ async function mockApp(page: Page, options: { directories?: string[]; defaultPar
   await page.route('**/api/threads', route => route.fulfill({ json: threads }));
   await page.route('**/api/new-session/*', route => route.fulfill({ status: 404, json: { error: 'not-found', message: 'not retained' } }));
   await page.route('**/api/new-session/options', route => route.fulfill({ json: { directories: options.directories ?? ['/home/test/dev', '/home/test/work'], defaultParent: options.defaultParent ?? '/home/test/dev' } }));
-  await page.route('**/api/threads/*/events', route => route.fulfill({ status: 200, contentType: 'text/event-stream', body: 'event: ready\ndata: {}\n\n' }));
+  await mockOpenEventSource(page);
   await page.route('**/api/threads/*/history*', route => route.fulfill({ json: { thread, blocked: false, data: [], nextCursor: null } }));
   await page.goto('/');
   return { setThreads: (next: unknown[]) => { threads = next; } };

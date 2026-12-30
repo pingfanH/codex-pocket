@@ -1,4 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test';
+import { mockOpenEventSource } from './open-event-source.js';
 
 const loaded = { id: 'loaded-1', name: 'Loaded chat', preview: 'Already here', cwd: '/scratch/loaded', updatedAt: 10, recencyAt: 10, status: { type: 'idle', activeFlags: [] } };
 const saved = (id: string, name: string, loadedFlag = false) => ({ id, name, preview: `${name} preview`, cwd: `/scratch/${id}`, updatedAt: 10, recencyAt: 10, status: { type: 'idle', activeFlags: [] }, loaded: loadedFlag });
@@ -6,7 +7,7 @@ const saved = (id: string, name: string, loadedFlag = false) => ({ id, name, pre
 async function setup(page: Page, browse = true) {
   await page.route('**/api/status', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ connection: 'connected', canBrowseHistory: browse }) }));
   await page.route('**/api/threads', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify([loaded]) }));
-  await page.route('**/api/threads/*/events', route => route.fulfill({ status: 200, contentType: 'text/event-stream', body: 'event: ready\ndata: {}\n\n' }));
+  await mockOpenEventSource(page);
   await page.route('**/api/threads/*/history*', route => route.fulfill({ contentType: 'application/json', body: JSON.stringify({ thread: loaded, blocked: false, data: [], nextCursor: null }) }));
   await page.goto('/');
   const code = await (await page.request.get('http://127.0.0.1:44319/code')).text();

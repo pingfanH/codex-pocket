@@ -148,6 +148,33 @@ test('Android pairing and bearer routes work over HTTP independently of browser 
   assert.equal((await pair()).status, 401);
   assert.equal((await fetch(app.origin + '/api/threads', { headers: auth })).status, 401);
   assert.equal((await get('saved-threads')).status, 200);
+  assert.equal((await fetch(app.origin + '/api/mobile/thread-activity', { headers })).status, 401);
+  mock.saved([]);
+  mock.metadata('thread-1', { name: null, preview: '', status: { type: 'active' } });
+  const priorTurn = { id: 'previous-turn', status: 'completed', completedAt: 1760000000 };
+  mock.historyFixture({ turns: [{ id: 'current-turn', status: 'inProgress' }, priorTurn], entries: [] });
+  const activityResponse = await get('thread-activity');
+  assert.equal(activityResponse.status, 200);
+  const activity = await activityResponse.json() as import('../src/daemon/types.js').ThreadActivity[];
+  const active = activity.find(row => row.id === 'thread-1');
+  assert.equal(active?.status.type, 'active');
+  assert.equal(active?.latestTurn?.id, 'current-turn');
+  assert.deepEqual(active?.recentTurns, [priorTurn]);
+  assert.deepEqual((await (await get('saved-threads?metadataOnly=1')).json()), { data: [], nextCursor: null });
+  assert.equal((await adapter.list()).some(row => 'recentTurns' in row), false);
+  assert.equal(mock.calls.some(call => call.method === 'thread/resume'), false);
+  const continuous = 'threads/thread-1/continuous';
+  assert.equal((await fetch(app.origin + '/api/mobile/' + continuous, {
+    method: 'POST', headers, body: JSON.stringify({ enabled: true }),
+  })).status, 401);
+  assert.equal((await post(continuous, { enabled: 'true' })).status, 400);
+  assert.equal((await post('threads/unloaded/continuous', { enabled: true })).status, 404);
+  assert.deepEqual(await (await post(continuous, { enabled: true })).json(), { continuousMode: true });
+  assert.equal((await (await get('threads/thread-1/history')).json() as { continuousMode: boolean }).continuousMode, true);
+  assert.equal((await (await get('threads/thread-2/history')).json() as { continuousMode: boolean }).continuousMode, false);
+  assert.deepEqual(await (await post(continuous, { enabled: false })).json(), { continuousMode: false });
+  mock.historyFixture(undefined);
+  mock.saved([{ id: 'thread-1', name: 'Scratch conversation', cwd: '/scratch', preview: 'Hello', updatedAt: 1, status: { type: 'idle' } }]);
   mock.metadata('thread-1', { model: 'openai/mock-deep', reasoningEffort: 'high' });
   const history = await get('threads/thread-1/history');
   assert.equal(history.status, 200);

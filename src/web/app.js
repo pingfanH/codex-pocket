@@ -4,8 +4,9 @@ import { loadAttachmentDrafts, saveAttachmentDrafts, clearAttachmentDrafts } fro
 import { mountTurnOptions } from './turn-options.js';
 import { setComputerControlPaired, setupComputerControl } from './computer-control.js';
 const $ = id => document.getElementById(id);
-let selected, source, epoch = 0, cursor, busy = false, dirty = false, timer, threads = [];
+let selected, source, epoch = 0, cursor, latestRead, earlierRead, dirty = false, timer, threads = [];
 let lastHistoryRead = 0;
+let streamDegraded = false, connectionRevision = 0;
 let pickerScope = 'loaded', pickerCursor = null, pickerLoading = false, pickerGeneration = 0, pickerTimer, pickerQuery = '';
 let historyLoading = false, historyFailed = false, historyScrollTimer, historyScrollAt = 0, historyAutoArmed = true;
 const opening = new Set();
@@ -248,8 +249,16 @@ function timeLabel(seconds) {
   const yesterday = new Date(today); yesterday.setDate(today.getDate() - 1);
   return date.toDateString() === yesterday.toDateString() ? 'Yesterday' : date.toLocaleDateString([], { month: 'short', day: 'numeric' });
 }
-function setConnection(state) {
-  $('connection').dataset.state = state; $('connection').textContent = state[0].toUpperCase() + state.slice(1);
+function setConnection(state, label = state[0].toUpperCase() + state.slice(1)) {
+  const badge = $('connection');
+  badge.dataset.state = state;
+  if (badge.textContent !== label) badge.textContent = label;
+}
+function setDaemonConnection(state) {
+  if (connected !== (state === 'connected')) ++connectionRevision;
+  connected = state === 'connected';
+  setConnection(state, state === 'offline' ? 'Codex offline' : state === 'connecting' ? 'Connecting to Codex' : undefined);
+  if (!connected) ready = false;
 }
 function showActivity(text, state) {
   const node = $('activity');
@@ -263,17 +272,50 @@ function showActivity(text, state) {
     node.append(label, dots);
   } else node.textContent = text;
 }
-function setActivity(thread, blocked = false) {
+function setActivity(thread, blocked = false, compacting = false) {
   const text = activity(thread, blocked);
-  showActivity(text, /Needs action/.test(text) ? 'blocked' : thread.status.type);
+  if (compacting && text === 'Working') {
+    showActivity('Compacting context', 'compacting');
+    return;
+  }
+  showActivity(text, text === 'Turn failed' ? 'failed' : text === 'Working' ? 'active' : /Needs action/.test(text) ? 'blocked' : 'idle');
 }
-async function api(path, signal) { const res = await fetch(path, { cache: 'no-store', signal }); const body = await res.json(); if (!res.ok) { const err = new Error(body.message); err.code = body.error; if (res.status === 401) showPairing(); throw err; } return body; }
+async function api(path, signal) {
+  const res = await fetch(path, { cache: 'no-store', signal });
+  signal?.throwIfAborted();
+  if (res.status === 401) { showPairing(); throw new Error('Pair this device again.'); }
+  const body = await res.json();
+  if (!res.ok) { const err = new Error(body.message); err.code = body.error; throw err; }
+  return body;
+}
 function error(err) { $('error').textContent = typeof err === 'string' ? err : err.message; }
-function activity(thread, blocked = false) { return blocked || thread.status.activeFlags?.some(f => /approval|input/i.test(f)) ? 'Needs action in Codex CLI' : thread.status.type === 'active' ? 'Working' : thread.status.type === 'systemError' ? 'Turn failed' : thread.status.type; }
-async function status() {
+function failedTurn(thread) { return thread?.latestTurn ? thread.latestTurn.status === 'failed' : thread?.status.type === 'systemError'; }
+function activeTurnId(thread) { return thread?.status.type === 'active' && thread.latestTurn?.status === 'inProgress' ? thread.latestTurn.id : undefined; }
+function activity(thread, blocked = false) {
+  if (failedTurn(thread)) return 'Turn failed';
+  if (blocked || thread.status.activeFlags?.some(f => /approval|input/i.test(f))) return 'Needs action in Codex CLI';
+  return (thread.latestTurn ? thread.latestTurn.status === 'inProgress' : thread.status.type === 'active') ? 'Working' : 'idle';
+}
+let statusRead;
+function status() {
   if (!authenticated) return;
-  try { const state = await api('/api/status', AbortSignal.timeout(25000)); setConnection(state.connection); connected = state.connection === 'connected'; canAttachImages = state.canAttachImages === true; canBrowseHistory = state.canBrowseHistory === true; canConfigureTurns = state.canConfigureTurns === true; $('pair-android').hidden = !state.canPairAndroid; updateHistoryCapability(); updateComposer(); if (connected && canConfigureTurns) void refreshModels(); }
-  catch { setConnection('offline'); connected = false; canAttachImages = false; canBrowseHistory = false; updateHistoryCapability(); updateComposer(); }
+  if (statusRead) return statusRead;
+  const revision = connectionRevision;
+  statusRead = (async () => {
+    try {
+      const state = await api('/api/status', AbortSignal.timeout(4000));
+      if (!authenticated || revision !== connectionRevision) return;
+      setDaemonConnection(state.connection);
+      canAttachImages = state.canAttachImages === true; canBrowseHistory = state.canBrowseHistory === true; canConfigureTurns = state.canConfigureTurns === true; $('pair-android').hidden = !state.canPairAndroid;
+      updateHistoryCapability(); updateComposer(); if (connected && canConfigureTurns) void refreshModels();
+    } catch {
+      if (!authenticated || revision !== connectionRevision) return;
+      if (connected) ++connectionRevision;
+      setConnection('offline', 'Pocket offline'); connected = ready = false;
+      canAttachImages = false; canBrowseHistory = false; updateHistoryCapability(); updateComposer();
+    }
+  })().finally(() => { statusRead = undefined; });
+  return statusRead;
 }
 function titleFor(thread) { return thread.name?.trim() || thread.preview?.trim() || 'Untitled conversation'; }
 function updateConversationTitle(thread) {
@@ -359,12 +401,13 @@ function threadButton(thread) {
   main.append(title, metadata);
   const glyph = icon('chat'); glyph.classList.add('thread-glyph');
   button.append(glyph, main);
-  const blocked = /Needs action/.test(activity(thread)), active = thread.status?.type === 'active';
+  const label = activity(thread);
+  const blocked = /Needs action/.test(label), active = label === 'Working', failed = label === 'Turn failed';
   const receipt = readReceipts.get(thread.id), unread = receipt?.finished && receipt.finished !== receipt.seen;
-  if (blocked || active || unread) {
+  if (failed || blocked || active || unread) {
     const state = document.createElement('span');
-    state.className = `thread-state${blocked ? ' blocked' : active ? '' : ' unread'}`;
-    state.title = blocked ? 'Needs action in Codex CLI' : active ? 'Working' : 'Finished — not viewed';
+    state.className = 'thread-state' + (failed ? ' failed' : blocked ? ' blocked' : active ? '' : ' unread');
+    state.title = failed || blocked || active ? label : 'Finished — not viewed';
     state.setAttribute('aria-label', state.title); button.append(state);
   }
   button.onclick = () => openOrSelect(thread);
@@ -671,7 +714,9 @@ function reconcileLocalMessages(threadId, entries) {
 function render(preservePosition = false) {
   if (preservePosition) viewportFollowLock = false;
   const follow = !preservePosition && (initialTranscript || followLatest);
-  if (!follow) readerAnchor = captureReaderAnchor();
+  // Keep the reader's anchor across live refreshes. An earlier image may
+  // still be loading and momentarily overlap the top of the viewport.
+  if (!follow && readerAnchor?.epoch !== epoch) readerAnchor = captureReaderAnchor();
   while (items.size > 1000) items.delete(items.keys().next().value);
   $('history-bound').hidden = items.size < 1000;
   const expanded = new Set([...$('transcript').querySelectorAll('details[open][data-key]')].map(details => details.dataset.key));
@@ -680,8 +725,27 @@ function render(preservePosition = false) {
   const existingRows = new Map([...transcript.children].map(row => [row.dataset.key, row]));
   const nextRows = [];
   const toolNames = { commandExecution: 'Terminal', fileChange: 'Files', reasoning: 'Thinking', mcpToolCall: 'Tool', webSearch: 'Search', plan: 'Plan' };
+  toolNames.contextCompaction = 'Context compacted';
   let activityGroup;
   for (const [key, { item, turnId }] of items) {
+    if (item.type === 'turnFailure' || item.type === 'turnStopped') {
+      activityGroup = undefined;
+      const stopped = item.type === 'turnStopped';
+      const signature = JSON.stringify(item);
+      const existing = existingRows.get(key);
+      if (existing?.itemSignature === signature) { nextRows.push(existing); continue; }
+      const row = document.createElement('article');
+      row.className = stopped ? 'message turn-stopped' : 'message turn-failure';
+      row.dataset.key = key; row.itemSignature = signature;
+      const label = document.createElement('strong'); label.textContent = stopped ? 'Response stopped.' : 'Turn failed';
+      row.setAttribute('aria-label', label.textContent);
+      row.append(label);
+      if (!stopped) {
+        const description = document.createElement('p'); description.textContent = item.text || 'Codex did not complete this turn.';
+        row.append(description);
+      }
+      nextRows.push(row); continue;
+    }
     const chat = ['userMessage', 'agentMessage'].includes(item.type);
     // Keep unchanged messages (especially decoded images) mounted while paging
     // or streaming. Recreating them briefly collapses their measured height.
@@ -736,21 +800,36 @@ function render(preservePosition = false) {
   if (follow) { scrollToLatest(); settleBottom(); }
   else { restoreReaderAnchor(); $('new-content').hidden = atBottom(); }
 }
+function cancelEarlierRead() {
+  earlierRead?.abort(); earlierRead = undefined;
+  historyLoading = false;
+}
+function resetConversationRequests() {
+  ++epoch;
+  source?.close(); source = undefined; streamDegraded = false;
+  latestRead?.abort(); latestRead = undefined; dirty = false;
+  cancelEarlierRead();
+  clearTimeout(timer); timer = undefined;
+  clearTimeout(historyScrollTimer); historyScrollTimer = undefined;
+}
 async function hydrate(older = false) {
   if (!selected || !authenticated || document.hidden) return;
-  if (older && (!cursor || items.size >= 1000)) return;
-  if (busy) { if (!older) dirty = true; return; }
-  busy = true; const current = epoch; const id = selected.id;
+  if (older && (!cursor || items.size >= 1000 || earlierRead)) return;
+  if (!older && latestRead) { dirty = true; return; }
+  const request = new AbortController();
+  if (older) earlierRead = request; else latestRead = request;
+  const current = epoch, id = selected.id, revision = connectionRevision;
+  const isCurrent = () => current === epoch && request === (older ? earlierRead : latestRead);
   const requestedCursor = cursor;
   if (older) { historyAutoArmed = false; historyLoading = true; updateHistoryControl(); }
   try {
-    const page = await api(`/api/threads/${id}/history${older ? `?cursor=${encodeURIComponent(requestedCursor)}` : ''}`, AbortSignal.timeout(25000));
+    const page = await api(`/api/threads/${id}/history${older ? `?cursor=${encodeURIComponent(requestedCursor)}` : ''}`, AbortSignal.any([request.signal, AbortSignal.timeout(25000)]));
     // A slow response may arrive after the reader has started another swipe.
     // Hold the prepend until that motion settles, without starting another read.
-    while (older && current === epoch && Date.now() - historyScrollAt < 180) {
+    while (older && isCurrent() && Date.now() - historyScrollAt < 180) {
       await new Promise(resolve => setTimeout(resolve, 180));
     }
-    if (current !== epoch) return;
+    if (!isCurrent()) return;
     if (older) {
       // Stop automatic paging if the source cannot advance, rather than loop.
       if (page.nextCursor && (page.nextCursor === requestedCursor || !page.data.some(entry => !items.has(`${entry.turnId}/${entry.item.id}`)))) throw new Error('Earlier history did not advance. Try loading it again.');
@@ -759,11 +838,13 @@ async function hydrate(older = false) {
       items.clear(); for (const [key, value] of combined) items.set(key, value);
       cursor = page.nextCursor; historyFailed = false;
       reconcileLocalMessages(id, page.data);
-      render(true); updateHistoryControl(); restoreReaderAnchor();
+      render(!followLatest); updateHistoryControl();
+      updateComposer();
+      return;
     } else {
       // A reconnect can skip more than one page. Keep older rows only if this
       // window still overlaps them, so the cursor can always reach the gap.
-      const first = page.data[0];
+      const first = page.data.find(entry => !['turnFailure', 'turnStopped'].includes(entry.item.type)) ?? page.data[0];
       const firstKey = first && `${first.turnId}/${first.item.id}`;
       if (page.nextCursor && items.has(firstKey)) {
         let inWindow = false;
@@ -772,20 +853,47 @@ async function hydrate(older = false) {
           if (inWindow) items.delete(key);
         }
       } else items.clear();
-      if (!items.size) cursor = page.nextCursor;
+      if (!items.size) {
+        if (cursor !== page.nextCursor) {
+          cancelEarlierRead();
+          historyAutoArmed = true;
+          historyFailed = false;
+        }
+        cursor = page.nextCursor;
+      }
       lastHistoryRead = Date.now();
-      for (const entry of page.data) items.set(`${entry.turnId}/${entry.item.id}`, entry);
+      for (const entry of page.data) {
+        const key = `${entry.turnId}/${entry.item.id}`;
+        items.delete(key); items.set(key, entry);
+      }
       reconcileLocalMessages(id, page.data);
       render();
     }
-    if (older || cursor === undefined) cursor = page.nextCursor;
-    updateHistoryControl(); updateConversationTitle(page.thread); setActivity(page.thread, page.blocked); selected = { ...page.thread, blocked: page.blocked, question: page.question ?? null }; ready = true; observeCompletions([page.thread]); markCurrentViewed(); renderThreads(); updateComposer(); $('error').textContent = '';
-  } catch (err) { if (current === epoch) { if (older) historyFailed = true; error(err); } }
+    updateHistoryControl(); updateConversationTitle(page.thread);
+    const activeCompaction = page.activeCompaction;
+    setActivity(page.thread, page.blocked, !!activeCompaction);
+    selected = { ...page.thread, blocked: page.blocked, question: page.question ?? null, activeCompaction };
+    updateListedThread(page.thread);
+    if (revision === connectionRevision) {
+      if (!connected) setDaemonConnection('connected');
+      ready = true;
+    } else if (connected && !ready) {
+      // Health changed during this read. Recheck the turn before enabling sends.
+      dirty = true;
+    }
+    observeCompletions([page.thread]); markCurrentViewed(); renderThreads(); updateComposer();
+    if (!historyFailed) $('error').textContent = '';
+  } catch (err) { if (isCurrent()) { if (older) historyFailed = true; error(err); } }
   finally {
-    busy = false;
-    if (current === epoch) { historyLoading = false; updateHistoryControl(); restoreReaderAnchor(); }
-    if (dirty) { dirty = false; schedule(); }
-    if (current === epoch && historyAutoArmed) scheduleEarlierHistory();
+    if (isCurrent()) {
+      if (older) {
+        earlierRead = undefined; historyLoading = false; updateHistoryControl(); restoreReaderAnchor();
+      } else {
+        latestRead = undefined;
+        if (dirty) { dirty = false; schedule(); }
+      }
+      if (historyAutoArmed) scheduleEarlierHistory();
+    }
   }
 }
 function updateHistoryControl() {
@@ -797,7 +905,7 @@ function updateHistoryControl() {
   $('older').textContent = historyLoading ? 'Loading earlier messages…' : historyFailed ? 'Retry earlier messages' : 'Load earlier messages';
 }
 function maybeLoadEarlier() {
-  if (!historyAutoArmed || !ready || followLatest || busy || historyFailed || scroller.scrollTop > 160) return;
+  if (!historyAutoArmed || !ready || followLatest || latestRead || earlierRead || historyFailed || scroller.scrollTop > 160) return;
   void hydrate(true);
 }
 function scheduleEarlierHistory() {
@@ -811,9 +919,12 @@ function scheduleEarlierHistory() {
   }, 180);
 }
 function schedule() { if (!timer) timer = setTimeout(() => { timer = undefined; void hydrate(); }, 250); }
+function updateListedThread(thread) {
+  threads = threads.map(entry => entry.id === thread.id ? { ...entry, ...thread } : entry);
+}
 function select(thread, navigate = false) {
   if (navigate) recordConversation(thread);
-  source?.close(); ++epoch; selected = thread; ready = false; initialTranscript = true; followLatest = true; viewportFollowLock = false; historyLoading = false; historyFailed = false; historyAutoArmed = true; setView('conversation'); items.clear(); cursor = undefined;
+  resetConversationRequests(); selected = thread; ready = false; initialTranscript = true; followLatest = true; viewportFollowLock = false; historyFailed = false; historyAutoArmed = true; setView('conversation'); items.clear(); cursor = undefined;
   $('picker').hidden = false; $('conversation').hidden = false;
   updateConversationTitle(thread);
   renderThreads();
@@ -823,40 +934,68 @@ function select(thread, navigate = false) {
   if ([...localMessages.values()].some(message => message.threadId === thread.id)) render();
   lastHistoryRead = 0;
   connectEvents();
+  void hydrate();
   void checkSubmission(thread.id);
 }
 function connectEvents() {
+  if (!selected || !authenticated || document.hidden) return;
   source?.close();
   const stream = source = new EventSource(`/api/threads/${selected.id}/events`);
   const current = epoch;
   const isCurrent = () => current === epoch && source === stream;
-  stream.addEventListener('ready', () => { if (isCurrent()) void hydrate(); });
+  stream.addEventListener('ready', () => {
+    if (!isCurrent()) return;
+    streamDegraded = false;
+    // History and SSE connect independently. Read again after the subscription
+    // is active to cover events between the first snapshot and stream setup.
+    schedule();
+  });
   stream.addEventListener('change', event => {
     if (!isCurrent()) return;
     const notice = JSON.parse(event.data);
     if (notice.method === 'turn/completed') {
-      $('announcement').textContent = 'Reply finished';
+      $('announcement').textContent = notice.turnStatus === 'interrupted' ? 'Response stopped.'
+        : notice.turnStatus === 'failed' ? 'Turn failed' : 'Reply finished';
       if (notice.turnId && ['completed', 'failed'].includes(notice.turnStatus)) playCompletionSound(selected.id, notice.turnId);
     }
-    if (notice.needsCli) { selected.blocked = true; setActivity(selected, true); }
-    if (notice.method === 'turn/started') { selected.question = null; selected.status = { type: 'active' }; setActivity(selected, selected.blocked); }
+    const startsTurn = notice.method === 'turn/started';
+    // History may already show a newer turn when an earlier terminal event arrives.
+    // Announce the outcome above and rehydrate, but leave the current controls alone.
+    if (!startsTurn && notice.turnId && selected.latestTurn && notice.turnId !== selected.latestTurn.id) {
+      schedule();
+      return;
+    }
+    if (notice.needsCli) selected.blocked = true;
+    if (startsTurn) {
+      selected.question = null; selected.activeCompaction = undefined; selected.status = { type: 'active' };
+    }
+    if (notice.turnId && notice.turnStatus) {
+      selected.latestTurn = { id: notice.turnId, status: notice.turnStatus };
+      if (notice.turnStatus !== 'inProgress') selected.activeCompaction = undefined;
+      updateListedThread({ id: selected.id, latestTurn: selected.latestTurn, status: selected.status });
+      renderThreads();
+    }
+    if (notice.compaction === 'started') selected.activeCompaction = { turnId: notice.turnId };
+    if (notice.compaction === 'completed') selected.activeCompaction = undefined;
+    setActivity(selected, selected.blocked, !!selected.activeCompaction);
     updateComposer();
     schedule();
   });
   stream.addEventListener('connection', event => {
     if (!isCurrent()) return;
     const state = JSON.parse(event.data);
-    setConnection(state.connection);
-    connected = state.connection === 'connected';
-    ready = false;
+    setDaemonConnection(state.connection);
     updateComposer();
-    if (connected) connectEvents();
+    if (connected) { connectEvents(); void hydrate(); }
   });
   stream.onerror = () => {
     if (!isCurrent()) return;
+    // The browser may keep reopening a broken stream while HTTP works. Only
+    // signal its first failure, and let the independent health check settle it.
+    if (streamDegraded) return;
+    streamDegraded = true;
     setConnection('reconnecting');
-    ready = false;
-    updateComposer();
+    void recoverConnection();
   };
 }
 const stopping = new Set();
@@ -865,27 +1004,28 @@ function updateComposer() {
   if ($('app').dataset.view === 'new-session') updateNewSessionForm();
   const pending = selected && submissions.get(selected.id);
   const questionReply = selected?.question && !selected.blocked && (selected.status.type === 'idle' || (selected.status.type === 'active' && selected.latestTurn?.id === selected.question.turnId));
-  const activeTurnId = selected?.status.type === 'active' && selected.latestTurn?.status === 'inProgress' ? selected.latestTurn.id : null;
-  const stopKey = activeTurnId && `${selected.id}/${activeTurnId}`;
+  const activeId = activeTurnId(selected);
+  const stopKey = activeId && selected.id + '/' + activeId;
   const stopPending = stopping.has(stopKey);
   const lastStop = stopKey && stopFeedback?.key === stopKey ? stopFeedback : undefined;
-  $('stop').hidden = !activeTurnId;
+  $('stop').hidden = !activeId;
   $('stop').disabled = !connected || !ready || stopPending || !!lastStop?.confirmed;
   $('stop').setAttribute('aria-busy', String(stopPending));
-  const targetTurnId = activeTurnId ?? (questionReply ? selected.question.turnId : null);
+  const targetTurnId = activeId ?? (questionReply ? selected.question.turnId : null);
   const locked = pending && !pending.inHistory && (['sending', 'outcome-unknown'].includes(pending.state) || (pending.state === 'accepted' && (!targetTurnId || pending.turnId !== targetTurnId)));
   $('conversation-options').hidden = !canConfigureTurns;
   showConversationOptions(models, conversationOptions.get(selected?.id), !selected || !connected || !!locked);
   const draftImages = selected ? attachments.get(selected.id) ?? [] : [];
-  $('send').hidden = !!activeTurnId && !$('draft').value.trim() && !draftImages.length;
-  $('send').disabled = !selected || !connected || !ready || stopPending || ((!['idle', 'systemError'].includes(selected.status.type) || selected.latestTurn?.status === 'inProgress') && !activeTurnId) || selected.blocked || !!locked || !!preparationCount || (draftImages.length > 0 && !canAttachImages) || (!$('draft').value.trim() && !draftImages.length);
+  $('send').hidden = !!activeId && !$('draft').value.trim() && !draftImages.length;
+  $('send').disabled = !selected || !connected || !ready || stopPending || ((!['idle', 'systemError'].includes(selected.status.type) || selected.latestTurn?.status === 'inProgress') && !activeId) || selected.blocked || !!locked || !!preparationCount || (draftImages.length > 0 && !canAttachImages) || (!$('draft').value.trim() && !draftImages.length);
   $('attach').disabled = !selected || !canAttachImages || !!locked || !!preparationCount || draftImages.length >= MAX_IMAGES;
   $('attach').title = canAttachImages ? 'Attach images' : 'Image attachments unavailable';
   $('send').setAttribute('aria-label', pending?.state === 'sending' ? 'Sending…' : 'Send');
   $('send').setAttribute('aria-busy', String(pending?.state === 'sending'));
-  $('send').title = questionReply ? 'Reply to question' : activeTurnId ? 'Send follow-up' : 'Send';
-  $('draft').placeholder = questionReply ? 'Reply to question' : activeTurnId ? 'Follow-up' : 'Message';
-  const turnError = selected?.status.type === 'systemError' ? selected.latestTurn?.error || 'The last turn failed. You can send a new message to try again.' : '';
+  $('send').title = questionReply ? 'Reply to question' : activeId ? 'Send follow-up' : 'Send';
+  $('draft').placeholder = questionReply ? 'Reply to question' : activeId ? 'Follow-up' : 'Message';
+  const turnError = failedTurn(selected) && !items.has(selected.latestTurn?.id + '/pocket:turn-failure')
+    ? selected.latestTurn?.error || 'The last turn failed. You can send a new message to try again.' : '';
   const sendStatus = pending && ['failed', 'outcome-unknown'].includes(pending.state) ? pending.message ?? turnError : turnError;
   const stopped = selected?.latestTurn?.status === 'interrupted';
   $('submission-status').textContent = stopPending ? 'Stopping response…'
@@ -1051,7 +1191,7 @@ $('send').onclick = async () => {
   if ($('send').disabled || !selected) return;
   // Capture the target and exact text before any await or navigation.
   const question = selected.question;
-  const expectedTurnId = selected.status.type === 'active' ? selected.latestTurn?.id : undefined;
+  const expectedTurnId = activeTurnId(selected);
   const threadId = selected.id, text = $('draft').value, images = [...(attachments.get(threadId) ?? [])];
   const options = !question && !expectedTurnId ? conversationOptions.get(threadId) : undefined;
   const pending = { id: crypto.randomUUID(), threadId, text, images, imageIds: images.map(image => image.id), state: 'sending', message: 'Sending…' };
@@ -1095,14 +1235,12 @@ $('draft').addEventListener('paste', event => {
   void addImageFiles(files);
 });
 function returnToList() {
-  ++epoch; ++openIntent; source?.close(); selected = undefined; ready = false;
-  clearTimeout(timer); timer = undefined;
+  resetConversationRequests(); ++openIntent; selected = undefined; ready = false;
   $('conversation').hidden = true; $('picker').hidden = false; setView('list'); updateComposer(); void list();
 }
 async function openNewSession(navigate = true) {
   if (!authenticated) return;
-  $('error').textContent = ''; source?.close(); ++epoch; ++openIntent; selected = undefined; ready = false;
-  clearTimeout(timer); timer = undefined;
+  $('error').textContent = ''; resetConversationRequests(); ++openIntent; selected = undefined; ready = false;
   if (navigate && history.state?.view !== 'new-session') history.pushState({ pocket: navigationSession, view: 'new-session' }, '');
   if (pendingCreation) {
     newChatOptions = pendingCreation.options;
@@ -1268,22 +1406,28 @@ $('new-session-retry').onclick = () => {
 };
 $('scope-loaded').onclick = () => setPickerScope('loaded'); $('scope-all').onclick = () => setPickerScope('all'); $('filter').oninput = event => setPickerQuery(event.target.value); $('more-threads').onclick = () => { if (!pickerLoading) void loadPicker({ append: true }); }; $('older').onclick = () => { historyFailed = false; void hydrate(true); };
 $('new-content').onclick = () => { followLatest = true; scrollToLatest(); settleBottom(); };
-document.addEventListener('visibilitychange', () => { if (document.hidden) { ++epoch; source?.close(); ready = false; updateComposer(); } else void bootstrap(); });
-window.addEventListener('pageshow', event => { if (event.persisted) void bootstrap(); });
-window.addEventListener('pagehide', () => source?.close());
-let checkingConnection = false;
-async function recoverConnection() {
-  if (document.hidden || !authenticated || checkingConnection) return;
-  checkingConnection = true;
-  try {
-    await status();
-    if (document.hidden || !authenticated || !connected || !selected) return;
-    if (!source || source.readyState === EventSource.CLOSED) connectEvents();
-    if (!busy && Date.now() - lastHistoryRead >= 8000) await hydrate();
-  } finally { checkingConnection = false; }
+function suspendConversation() {
+  resetConversationRequests(); ready = false; updateHistoryControl(); updateComposer();
+}
+function resumeConversation() {
+  if (!authenticated || !selected) { void bootstrap(); return; }
+  if (!source) connectEvents();
+  void recoverConnection(true);
+}
+document.addEventListener('visibilitychange', () => { if (document.hidden) suspendConversation(); else resumeConversation(); });
+window.addEventListener('pageshow', event => { if (event.persisted) resumeConversation(); });
+window.addEventListener('pagehide', suspendConversation);
+async function recoverConnection(force = false) {
+  if (document.hidden || !authenticated) return;
+  const current = epoch;
+  if (force && selected) void hydrate();
+  await status();
+  if (current !== epoch || document.hidden || !authenticated || !connected || !selected) return;
+  if (!source || source.readyState === EventSource.CLOSED) connectEvents();
+  if (!latestRead && (!ready || Date.now() - lastHistoryRead >= (streamDegraded ? 4000 : 8000))) void hydrate();
 }
 setInterval(recoverConnection, 5000);
-window.addEventListener('online', recoverConnection);
+window.addEventListener('online', () => void recoverConnection(true));
 
 let refreshingActivity = false;
 setInterval(async () => {
@@ -1319,8 +1463,8 @@ function showPairing(unpair = false) {
   models = undefined; modelRefreshAt = 0; canConfigureTurns = false;
   $('pair-android').hidden = true;
   if ($('android-pairing').open) $('android-pairing').close();
-  authenticated = false; connected = false; ready = false; ++epoch; source?.close(); selected = undefined;
-  clearTimeout(timer); timer = undefined; threads = []; items.clear();
+  authenticated = false; connected = false; ready = false; ++connectionRevision; resetConversationRequests(); selected = undefined;
+  threads = []; items.clear();
   if (unpair) {
     drafts.clear(); submissions.clear(); localMessages.clear();
     conversationOptions.clear(); newChatOptions = undefined;

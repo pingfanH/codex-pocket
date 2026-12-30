@@ -1,5 +1,6 @@
 import { createServer, type ServerResponse } from 'node:http';
 import { readFile, realpath } from 'node:fs/promises';
+import { pipeline } from 'node:stream/promises';
 import { fileURLToPath } from 'node:url';
 import { DaemonAdapter } from '../daemon/adapter.js';
 import { AttachmentStore } from './attachments.js';
@@ -9,7 +10,7 @@ import { PocketError } from '../daemon/types.js';
 import { parseTurnOptions } from '../daemon/turn-options.js';
 import { pairingImage, pairingLink } from './pairing.js';
 import { attachBrowserProxy } from './browser-proxy.js';
-import { fileRequest, str } from './workspace-files.js';
+import { fileRequest, openWorkspaceDownload, str } from './workspace-files.js';
 import { gitRequest, gitRoot } from './workspace-git.js';
 import { WorkspaceTerminals } from './workspace-terminal.js';
 import type { PushNotifications } from './push.js';
@@ -132,7 +133,25 @@ export function createApp(adapter: DaemonAdapter, port = 4317, options: { access
           const root = namespace === 'workspace' || namespace === 'fs' ? await gitRoot(cwd) ?? cwd : cwd;
           if (!access.isValid(owner)) throw new PocketError('unauthorized', 'This device is unpaired');
           if (namespace === 'workspace' && action === 'info') return json(200, { rootDir: root, terminal: !!terminals });
-          if (namespace === 'fs') return json(200, await fileRequest(root, action, payload));
+          if (namespace === 'fs' && action === 'download') {
+            const { fd, size } = await openWorkspaceDownload(root, payload.path);
+            try {
+              if (!access.isValid(owner)) throw new PocketError('unauthorized', 'This device is unpaired');
+              res.writeHead(200, { 'Content-Type': 'application/octet-stream', 'Content-Disposition': 'attachment', 'Content-Length': size });
+              if (size === 0) { res.end(); return; }
+              await pipeline(fd.createReadStream({ start: 0, end: size - 1, autoClose: false }), res);
+              return;
+            } finally { await fd.close(); }
+          }
+          if (namespace === 'fs') {
+            if (action === 'stat' && payload.relativeTo === 'cwd') {
+              try { return json(200, await fileRequest(cwd, action, payload)); }
+              catch (error) {
+                if (cwd === root || (error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+              }
+            }
+            return json(200, await fileRequest(root, action, payload));
+          }
           if (namespace === 'git') return json(200, await gitRequest(root, action, payload));
           if (namespace === 'terminal' && terminals) return json(200, await terminals.start(owner, cwd, payload));
           if (namespace === 'editor' && ['open', 'close', 'rename', 'delete'].includes(action)) {
@@ -178,11 +197,12 @@ export function createApp(adapter: DaemonAdapter, port = 4317, options: { access
       const newSession = /^\/api\/new-session\/([0-9a-f-]{36})$/i.exec(url.pathname);
       if (req.method === 'GET' && newSession) return json(200, await newSessions.get(newSession[1]));
       if (req.method === 'GET' && url.pathname === '/api/threads') return json(200, await adapter.list());
+      if (mobile && req.method === 'GET' && url.pathname === '/api/thread-activity') return json(200, await adapter.activity());
       if (req.method === 'GET' && url.pathname === '/api/saved-threads') {
         const cursor = url.searchParams.get('cursor') ?? undefined;
         const search = url.searchParams.get('search') ?? undefined;
         if ((cursor?.length ?? 0) > 4096 || (search?.length ?? 0) > 200) throw new PocketError('input', 'Search or cursor too long');
-        return json(200, await adapter.saved(cursor, search));
+        return json(200, await adapter.saved(cursor, search, !mobile || url.searchParams.get('metadataOnly') !== '1'));
       }
       const opening = /^\/api\/threads\/([a-zA-Z0-9_-]{1,128})\/open$/.exec(url.pathname);
       if (req.method === 'POST' && opening) {
@@ -198,12 +218,18 @@ export function createApp(adapter: DaemonAdapter, port = 4317, options: { access
       }
       const submission = /^\/api\/submissions\/([a-zA-Z0-9_-]{1,128})$/.exec(url.pathname);
       if (req.method === 'GET' && submission) return json(200, await adapter.submission(submission[1]));
-      const match = /^\/api\/threads\/([a-zA-Z0-9_-]{1,128})\/(history|events|messages|interrupt|command)$/.exec(url.pathname);
+      const match = /^\/api\/threads\/([a-zA-Z0-9_-]{1,128})\/(history|events|messages|interrupt|command|continuous)$/.exec(url.pathname);
       if (match) {
         const [, id, action] = match;
+        if (mobile && req.method === 'POST' && action === 'continuous') {
+          const input = await readJSON(req, 1024);
+          if (typeof input?.enabled !== 'boolean') throw new PocketError('input', 'Choose whether to enable continuous mode');
+          const continuousMode = await adapter.setContinuousMode(id, input.enabled, () => access.isValid(sessionId));
+          return json(200, { continuousMode });
+        }
         if (req.method === 'GET' && action === 'history') {
           const cursor = url.searchParams.get('cursor') ?? undefined;
-          if (cursor && cursor.length > 4096) throw new PocketError('input', 'Cursor too long');
+          if (cursor && cursor.length > (cursor.startsWith('pocket:') ? 12_000 : 4096)) throw new PocketError('input', 'Cursor too long');
           const page = await adapter.history(id, cursor);
           return json(200, options.attachments ? await options.attachments.history(id, page) : page);
         }
@@ -219,7 +245,17 @@ export function createApp(adapter: DaemonAdapter, port = 4317, options: { access
             res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
           };
           // Metadata only. Clients rehydrate authoritative bounded history on notices.
-          const onEvent = (event: any) => { if (!access.isValid(sessionId)) { res.end(); return; } if (event.params.threadId === id) write('change', { sequence: event.sequence, method: event.method, needsCli: event.requestId !== undefined, ...(event.method === 'turn/completed' && { turnStatus: event.params.turn?.status, turnId: event.params.turn?.id }) }); };
+          const onEvent = (event: any) => {
+            if (!access.isValid(sessionId)) { res.end(); return; }
+            if (event.params.threadId !== id) return;
+            const { method, params, sequence, requestId } = event;
+            write('change', {
+              sequence, method, needsCli: requestId !== undefined,
+              ...((method === 'turn/completed' || method === 'turn/started') && { turnStatus: params.turn?.status, turnId: params.turn?.id }),
+              ...(method === 'error' && params.willRetry === false && { turnStatus: 'failed', turnId: params.turnId }),
+              ...(params.item?.type === 'contextCompaction' && { compaction: method === 'item/started' ? 'started' : method === 'item/completed' ? 'completed' : undefined, turnId: params.turnId }),
+            });
+          };
           const onState = () => { if (!access.isValid(sessionId)) { res.end(); return; } write('connection', adapter.status()); };
           adapter.on('event', onEvent); adapter.on('state', onState);
           write('ready', { rehydrate: true });

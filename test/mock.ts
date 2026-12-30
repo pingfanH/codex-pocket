@@ -9,9 +9,15 @@ export async function mockDaemon() {
   const http = createServer(); const wss = new WebSocketServer({ server: http });
   const calls: any[] = [], replies: any[] = [];
   let entries: Entry[] = [{ turnId: 'turn-1', item: { id: 'user-1', type: 'userMessage', content: [{ type: 'text', text: '<img src=x onerror=alert(1)>  exact\ntext' }] } }, { turnId: 'turn-1', item: { id: 'assistant-1', type: 'agentMessage', text: 'Hello from the desktop' } }];
+  let historyFixture: { entries: Entry[]; turns: { id: string; status: string; error?: { message: string }; completedAt?: number }[] } | undefined;
+  const paginate = (rows: unknown[], cursor: string | null, limit: number) => {
+    const start = Number(cursor ?? 0);
+    return { data: rows.slice(start, start + limit), nextCursor: start + limit < rows.length ? String(start + limit) : null };
+  };
   let hold = false, incompatible = false, status = 'idle';
+  let turnHistoryErrors = 0;
   let loadedIds = ['thread-1', 'thread-2'];
-  let turnMode: 'normal' | 'hold' | 'timeout' | 'disconnect' | 'reject' = 'normal';
+  let turnMode: 'normal' | 'hold' | 'timeout' | 'timeout-unobserved' | 'disconnect' | 'reject' = 'normal';
   let threadStartMode: 'normal' | 'malformed' | 'reject' | 'timeout' | 'disconnect' = 'normal';
   let resumeMode: 'normal' | 'timeout' | 'disconnect' | 'timeout-accepted' | 'disconnect-accepted' = 'normal';
   const beforeFirstMessage = new Set<string>();
@@ -38,6 +44,11 @@ export async function mockDaemon() {
       return;
     }
     if (msg.id === undefined || hold) return;
+    if (msg.method === 'thread/turns/list' && turnHistoryErrors > 0) {
+      turnHistoryErrors--;
+      ws.send(JSON.stringify({ id: msg.id, error: { code: -32603, message: 'Temporary turn history error' } }));
+      return;
+    }
     if (msg.method === 'thread/start') {
       if (threadStartMode === 'reject') { ws.send(JSON.stringify({ id: msg.id, error: { code: -32000, message: 'Cannot create thread' } })); return; }
       const id = `new-thread-${++sessionCount}`;
@@ -88,6 +99,7 @@ export async function mockDaemon() {
       return;
     }
     if (msg.method === 'turn/start') {
+      if (turnMode === 'timeout-unobserved') return;
       if (turnMode === 'reject') { ws.send(JSON.stringify({ id: msg.id, error: { code: -32000, message: 'Competing turn is active' } })); return; }
       beforeFirstMessage.delete(msg.params.threadId);
       const turnId = `sent-${++turnCount}`; status = 'active';
@@ -114,6 +126,8 @@ export async function mockDaemon() {
       : msg.method === 'thread/list' ? (() => { const term = msg.params.searchTerm?.toLowerCase(); const records = savedRecords.filter(record => !term || String(record.name ?? '').toLowerCase().includes(term)); const start = msg.params.cursor ? Number(msg.params.cursor) : 0; const data = records.slice(start, start + (msg.params.limit ?? 50)); return { data, nextCursor: start + data.length < records.length ? String(start + data.length) : null }; })()
       : msg.method === 'thread/read' ? { thread: { ...(savedRecords.find(record => record.id === msg.params.threadId) ?? { id: msg.params.threadId, name: msg.params.threadId === 'thread-2' ? 'Other conversation' : 'Scratch conversation', cwd: '/scratch', updatedAt: 1, status: { type: status } }), status: { type: status }, ...metadata.get(msg.params.threadId) } }
       : msg.method === 'thread/resume' ? (() => { if (!loadedIds.includes(msg.params.threadId)) loadedIds.push(msg.params.threadId); return { thread: savedRecords.find(record => record.id === msg.params.threadId) ?? { id: msg.params.threadId, name: 'Resumed conversation', cwd: '/scratch', preview: 'Resumed', updatedAt: 1, status: { type: status } } }; })()
+      : msg.method === 'thread/turns/list' && historyFixture && msg.params.threadId === 'thread-1' ? paginate(historyFixture.turns, msg.params.cursor, msg.params.limit)
+      : msg.method === 'thread/items/list' && historyFixture && msg.params.threadId === 'thread-1' ? paginate([...historyFixture.entries].reverse(), msg.params.cursor, msg.params.limit)
       : msg.method === 'thread/turns/list' ? { data: [{ id: `sent-${turnCount}`, status: status === 'systemError' ? 'failed' : status === 'idle' ? 'completed' : 'inProgress', ...(status === 'systemError' ? { error: { message: 'Synthetic turn failure' } } : {}) }], nextCursor: null }
       : msg.method === 'thread/items/list' ? { data: msg.params.threadId === 'thread-2' ? [] : msg.params.cursor ? [{ turnId: 'older-turn', item: { id: 'old', type: 'agentMessage', text: 'Earlier history' } }] : [...entries].reverse(), nextCursor: msg.params.cursor ? null : 'older' }
       : { ok: true };
@@ -131,6 +145,8 @@ export async function mockDaemon() {
     resumeMode: (value: typeof resumeMode) => { resumeMode = value; },
     hold: (value: boolean) => { hold = value; }, incompatible: () => { incompatible = true; },
     entries: (value: Entry[]) => { entries = value; },
+    historyFixture: (value: typeof historyFixture) => { historyFixture = value; },
+    failTurnHistoryReads: (count: number) => { turnHistoryErrors = count; },
     notice: (value: object) => { for (const ws of wss.clients) ws.send(JSON.stringify(value)); },
     disconnect: () => { for (const ws of wss.clients) ws.terminate(); },
     close: async () => { for (const ws of wss.clients) ws.terminate(); await new Promise<void>(resolve => wss.close(() => http.close(() => resolve()))); await rm(dir, { recursive: true, force: true }); }

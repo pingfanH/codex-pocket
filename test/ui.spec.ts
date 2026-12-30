@@ -243,6 +243,49 @@ test('scrolling to the top during a live refresh queues history until the refres
   expect(olderCalls).toBe(1);
 });
 
+test('slow earlier pages do not block new messages or overwrite the live turn', async ({ page }) => {
+  const data = longTranscript(50);
+  const live = { ...scratchThread, status: { type: 'active', activeFlags: [] }, latestTurn: { id: 'new-turn', status: 'inProgress' } };
+  let latest = false, previous: Route | undefined;
+  await page.route('**/api/threads/thread-1/history*', route => {
+    if (new URL(route.request().url()).searchParams.has('cursor')) { previous = route; return; }
+    return route.fulfill({ json: latest
+      ? history(live, [...data, entry(51, { type: 'agentMessage', text: 'Live reply while older page waits' })], 'older')
+      : history(scratchThread, data, 'older') });
+  });
+  await pair(page);
+  await page.getByRole('button', { name: /Scratch conversation/ }).click();
+  await expect(page.locator('#transcript .message')).toHaveCount(50);
+  await page.locator('#message-scroll').dispatchEvent('touchstart');
+  await page.locator('#message-scroll').evaluate(el => { el.scrollTop = 0; });
+  await expect.poll(() => Boolean(previous)).toBe(true);
+  latest = true;
+  await page.request.get('http://127.0.0.1:44319/change');
+  await expect(page.locator('#transcript')).toContainText('Live reply while older page waits');
+  await expect(page.getByRole('button', { name: 'Stop response' })).toBeEnabled();
+  await previous!.fulfill({ json: history(scratchThread, [entry(200, { type: 'agentMessage', text: 'Earlier page finally arrived' }), data[0]]) });
+  await expect(page.locator('#transcript')).toContainText('Earlier page finally arrived');
+  await expect(page.locator('#transcript .message')).toHaveCount(52);
+  await expect(page.getByRole('button', { name: 'Stop response' })).toBeEnabled();
+});
+
+test('switching conversations discards a pending latest history read', async ({ page }) => {
+  let previous: Route | undefined;
+  await page.route('**/api/threads/*/history*', route => {
+    if (route.request().url().includes('thread-1/')) { previous = route; return; }
+    return route.fulfill({ json: history(otherScratchThread, [entry(1, { type: 'agentMessage', text: 'Current conversation reply' })]) });
+  });
+  await pair(page);
+  await page.getByRole('button', { name: /Scratch conversation/ }).click();
+  await expect.poll(() => Boolean(previous)).toBe(true);
+  await page.getByRole('button', { name: 'Conversations' }).click();
+  await page.getByRole('button', { name: /Other conversation/ }).click();
+  await expect(page.locator('#transcript')).toContainText('Current conversation reply');
+  await previous!.fulfill({ json: history(scratchThread, [entry(2, { type: 'agentMessage', text: 'Stale conversation reply' })]) });
+  await expect(page.locator('#title')).toHaveText('Other conversation');
+  await expect(page.locator('#transcript')).not.toContainText('Stale conversation reply');
+});
+
 test('mobile composer stays in the viewport with a long transcript', async ({ page }) => {
   await routeHistory(page, (threadId) => history(
     threadId === 'thread-2' ? otherScratchThread : scratchThread,
@@ -859,7 +902,7 @@ test('accepted messages stay visible across reload until history contains the ma
   await page.reload(); await page.getByRole('button', { name: /Other conversation/ }).click();
   await expect(page.locator('.local-message')).toContainText(text);
   delivered = true;
-  await page.request.get('http://127.0.0.1:44319/change');
+  await page.request.get('http://127.0.0.1:44319/change-other');
   await expect(page.locator('#transcript .userMessage')).toHaveCount(1);
   await expect(page.locator('.local-message')).toHaveCount(0);
   await expect(page.locator('#transcript')).toContainText(text);
@@ -985,6 +1028,42 @@ test('system error shows the actual turn error and allows explicit recovery whil
   expect(sends).toBe(1);
 });
 
+test('a failed turn updates the sidebar without opening the chat and stays in earlier history after recovery', async ({ page }) => {
+  const message = 'Error running remote compact task: stream disconnected before completion: SOCKS5 upstream closed before response headers';
+  const failure = entry(0, { id: 'pocket:turn-failure', type: 'turnFailure', text: message });
+  const messages = longTranscript(70).slice(1);
+  let latest = { id: failure.turnId, status: 'inProgress' };
+  // The daemon may still report active metadata when the turn has failed.
+  const thread = () => ({ ...scratchThread, status: { type: 'active', activeFlags: [] }, latestTurn: latest });
+  await page.route('**/api/threads/thread-1/history*', route => {
+    const older = new URL(route.request().url()).searchParams.has('cursor');
+    return route.fulfill({ json: older
+      ? history(thread(), [failure, ...messages.slice(0, 19)])
+      : history(thread(), messages.slice(19), 'older') });
+  });
+  await pair(page);
+  await page.route('**/api/threads', route => route.fulfill({ json: [thread()] }));
+  await page.reload();
+  const row = page.locator('[data-thread-id="thread-1"]');
+  await expect(row.locator('.thread-state')).toHaveAttribute('aria-label', 'Working');
+  latest = { ...latest, status: 'failed' };
+  await expect(row.locator('.thread-state')).toHaveAttribute('aria-label', 'Turn failed', { timeout: 8000 });
+  await expect(page.locator('#conversation')).toBeHidden();
+  latest = { id: messages.at(-1)!.turnId, status: 'completed' };
+  await expect(row.locator('.thread-state.failed')).toHaveCount(0, { timeout: 8000 });
+
+  await page.reload();
+  await row.click();
+  await expect(page.locator('#transcript')).toContainText('Codex message 69');
+  const earlier = page.getByRole('button', { name: 'Load earlier messages', exact: true });
+  await expect(earlier).toBeAttached();
+  await earlier.evaluate((button: HTMLButtonElement) => button.click());
+  const errors = page.locator('#transcript .turn-failure');
+  await expect(errors.locator('p')).toHaveText(message);
+  await expect(errors).toHaveCount(1);
+  await expect(page.locator('#transcript > article').first()).toHaveClass(/turn-failure/);
+});
+
 test('mobile list fills the screen despite a stale keyboard viewport', async ({ page }) => {
   await page.emulateMedia({ colorScheme: 'dark' });
   await page.addInitScript(() => {
@@ -1031,6 +1110,115 @@ test('Stop targets the displayed turn, keeps the draft, and disappears when inte
   await expect(page.locator('#draft')).toHaveValue('Draft for the next turn');
   await expect(page.locator('#send')).toBeEnabled();
   expect(calls).toBe(1);
+});
+
+test('a disconnect is visible on mobile and a desktop stop is retained after reconnect', async ({ page }) => {
+  let connection = 'connected';
+  let interrupted = false;
+  await page.route('**/api/submissions', route => route.fulfill({ json: [] }));
+  const stopped = { turnId: 'desktop-turn', item: { id: 'pocket:turn-stopped', type: 'turnStopped', status: 'interrupted' } };
+  const thread = () => ({ ...scratchThread, status: { type: 'active', activeFlags: [] }, latestTurn: interrupted
+    ? { id: 'next-turn', status: 'inProgress' }
+    : { id: stopped.turnId, status: 'inProgress' } });
+  await page.addInitScript(() => {
+    class TestEventSource extends EventTarget {
+      static CLOSED = 2;
+      static current?: TestEventSource;
+      readyState = 1;
+      onerror?: (event: Event) => void;
+      constructor() {
+        super();
+        TestEventSource.current = this;
+        this.addEventListener('error', event => this.onerror?.(event));
+        queueMicrotask(() => this.dispatchEvent(new Event('ready')));
+      }
+      close() { this.readyState = TestEventSource.CLOSED; }
+    }
+    Object.defineProperty(window, 'EventSource', { value: TestEventSource });
+  });
+  await page.route('**/api/status', route => connection === 'unreachable' ? route.abort() : route.fulfill({ json: { connection } }));
+  await routeHistory(page, () => history(thread(), interrupted ? [stopped, entry(1, { type: 'agentMessage', text: 'Next response' })] : []));
+  await pair(page);
+  await page.getByRole('button', { name: /Scratch conversation/ }).click();
+  await expect(page.getByRole('button', { name: 'Stop response' })).toBeEnabled();
+  await page.locator('#draft').fill('Keep the draft through the outage');
+  const emit = (type: string, data?: object) => page.evaluate(({ type, data }) => {
+    (EventSource as typeof EventSource & { current: EventSource }).current.dispatchEvent(new MessageEvent(type, { data: JSON.stringify(data) }));
+  }, { type, data });
+
+  connection = 'offline';
+  await emit('connection', { connection });
+  await expect(page.locator('#connection')).toHaveText('Codex offline');
+  await expect(page.locator('#connection')).toBeVisible();
+  await expect(page.locator('#send')).toBeDisabled();
+  connection = 'unreachable';
+  await emit('error');
+  await expect(page.locator('#connection')).toHaveText('Reconnecting');
+  await page.evaluate(() => window.dispatchEvent(new Event('online')));
+  await expect(page.locator('#connection')).toHaveText('Pocket offline');
+  await expect(page.locator('#draft')).toHaveValue('Keep the draft through the outage');
+
+  connection = 'connected';
+  interrupted = true;
+  await emit('connection', { connection });
+  const row = page.locator('#transcript .turn-stopped');
+  await expect(row).toHaveText('Response stopped.');
+  await expect(page.locator('#transcript')).toContainText('Next response');
+  await expect(page.locator('#connection')).toBeHidden();
+  await expect(page.locator('#draft')).toHaveValue('Keep the draft through the outage');
+  await expect(page.locator('#send')).toBeEnabled();
+  const stopStillEnabled = await page.evaluate(notice => {
+    (EventSource as typeof EventSource & { current: EventSource }).current.dispatchEvent(new MessageEvent('change', { data: JSON.stringify(notice) }));
+    const stop = document.querySelector<HTMLButtonElement>('#stop')!;
+    return !stop.hidden && !stop.disabled;
+  }, { method: 'turn/completed', turnStatus: 'interrupted', turnId: stopped.turnId });
+  expect(stopStillEnabled).toBe(true);
+  await expect(page.locator('#announcement')).toHaveText('Response stopped.');
+  await emit('ready');
+  await expect(row).toHaveCount(1);
+});
+
+test('foregrounding catches up over HTTP while the live stream keeps failing', async ({ page }) => {
+  let updated = false;
+  await page.route('**/api/submissions', route => route.fulfill({ json: [] }));
+  await page.route('**/api/status', route => route.fulfill({ json: { connection: 'connected' } }));
+  await page.addInitScript(() => {
+    class BrokenEventSource extends EventTarget {
+      static CLOSED = 2;
+      static current?: BrokenEventSource;
+      readyState = 0;
+      onerror?: () => void;
+      constructor() {
+        super();
+        BrokenEventSource.current = this;
+        this.addEventListener('error', () => this.onerror?.());
+        queueMicrotask(() => this.dispatchEvent(new Event('error')));
+      }
+      close() { this.readyState = BrokenEventSource.CLOSED; }
+    }
+    Object.defineProperty(window, 'EventSource', { value: BrokenEventSource });
+  });
+  await routeHistory(page, () => history(scratchThread, [entry(1, { type: 'agentMessage', text: updated ? 'Updated on desktop' : 'Original reply' })]));
+  await pair(page);
+  await page.getByRole('button', { name: /Scratch conversation/ }).click();
+  await expect(page.locator('#transcript')).toContainText('Original reply');
+  await expect(page.locator('#connection')).toBeHidden();
+  await page.locator('#draft').fill('Still my draft');
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { value: true, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  updated = true;
+  await page.evaluate(() => {
+    Object.defineProperty(document, 'hidden', { value: false, configurable: true });
+    document.dispatchEvent(new Event('visibilitychange'));
+  });
+  await expect(page.locator('#transcript')).toContainText('Updated on desktop');
+  await expect(page.locator('#connection')).toBeHidden();
+  await page.evaluate(() => (EventSource as typeof EventSource & { current: EventSource }).current.dispatchEvent(new Event('error')));
+  await expect(page.locator('#connection')).toBeHidden();
+  await expect(page.locator('#draft')).toHaveValue('Still my draft');
+  await expect(page.locator('#send')).toBeEnabled();
 });
 
 test('compact mobile composer fits alongside the actions and the header can open a new chat', async ({ page }) => {

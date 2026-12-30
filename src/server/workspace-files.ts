@@ -1,6 +1,7 @@
 import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { lstat, mkdir, open, readdir, realpath, rename, rm, stat } from 'node:fs/promises';
+import { homedir } from 'node:os';
 import { basename, dirname, isAbsolute, relative, resolve, sep } from 'node:path';
 import { promisify } from 'node:util';
 import { PocketError } from '../daemon/types.js';
@@ -8,6 +9,7 @@ import { PocketError } from '../daemon/types.js';
 const runFile = promisify(execFile);
 const ripgrep = process.env.POCKET_RG_BIN ?? 'rg';
 const maxFileSize = 15 * 1024 * 1024;
+const maxDownloadSize = 64 * 1024 * 1024;
 export type Payload = Record<string, unknown>;
 
 export function str(value: unknown, label: string, max = 4096): string {
@@ -26,8 +28,32 @@ function outside(): never {
   throw new PocketError('forbidden', 'Path is outside the current workspace');
 }
 
+function resolveFilePath(root: string, input: unknown) {
+  return resolve(root, str(input ?? '.', 'file path'));
+}
+
+function resolveReadPath(root: string, input: unknown) {
+  const path = str(input ?? '.', 'file path');
+  return path.startsWith('~/') ? resolve(homedir(), path.slice(2)) : resolve(root, path);
+}
+
+export async function openWorkspaceDownload(root: string, input: unknown) {
+  const path = resolveReadPath(root, input);
+  if (!(await stat(path)).isFile()) throw new PocketError('input', 'Choose an ordinary file');
+  const fd = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
+  try {
+    const info = await fd.stat();
+    if (!info.isFile()) throw new PocketError('input', 'Choose an ordinary file');
+    if (info.size > maxDownloadSize) throw new PocketError('size', 'Download exceeds 64 MiB');
+    return { fd, size: info.size };
+  } catch (error) {
+    await fd.close();
+    throw error;
+  }
+}
+
 export async function workspacePath(root: string, input: unknown, forCreation = false) {
-  const path = resolve(root, str(input ?? '.', 'file path'));
+  const path = resolveFilePath(root, input);
   if (!within(root, path)) outside();
   if (forCreation && path !== root) {
     // Resolve the nearest existing parent, including symlinks, before creating.
@@ -62,17 +88,13 @@ function fileEncoding(bytes: Buffer) {
   return bytes.includes(0) || !Buffer.from(bytes.toString('utf8'), 'utf8').equals(bytes) ? 'base64' : 'utf8';
 }
 
-async function directoryEntries(root: string, path: string) {
+async function directoryEntries(path: string) {
   const names = await readdir(path, { withFileTypes: true });
   if (names.length > 10_000) throw new PocketError('size', 'Directory exceeds 10,000 entries');
   const entries = [];
   for (const entry of names) {
     if (!entry.isDirectory() && !entry.isFile() && !entry.isSymbolicLink()) continue;
     const child = resolve(path, entry.name);
-    if (entry.isSymbolicLink()) {
-      const target = await realpath(child).catch(() => undefined);
-      if (!target || !within(root, target)) continue;
-    }
     const info = await stat(child).catch(() => undefined);
     if (!info || (!info.isFile() && !info.isDirectory())) continue;
     entries.push({ name: entry.name, type: mode(info), size: info.size, mtime: info.mtimeMs });
@@ -81,6 +103,7 @@ async function directoryEntries(root: string, path: string) {
 }
 
 async function fileData(path: string) {
+  if (!(await stat(path)).isFile()) throw new PocketError('input', 'Choose an ordinary file');
   // O_NONBLOCK avoids a renamed FIFO stalling the server. Read at most the size limit.
   const fd = await open(path, constants.O_RDONLY | constants.O_NONBLOCK);
   try {
@@ -111,10 +134,14 @@ export async function fileRequest(root: string, action: string, payload: Payload
     await rename(from, to);
     return { from: displayPath(root, from), to: displayPath(root, to) };
   }
-  const path = await workspacePath(root, payload.path, ['create', 'write', 'mkdir'].includes(action));
+  // A paired device can browse and open host files outside the project.
+  // Mutations and recursive search still use the workspace boundary.
+  const path = action === 'ls' || action === 'stat' || action === 'read'
+    ? resolveReadPath(root, payload.path)
+    : await workspacePath(root, payload.path, ['create', 'write', 'mkdir'].includes(action));
   const name = displayPath(root, path);
   switch (action) {
-    case 'ls': return { entries: await directoryEntries(root, path) };
+    case 'ls': return { entries: await directoryEntries(path) };
     case 'stat': {
       const info = await stat(path);
       const type = mode(info);
@@ -127,7 +154,7 @@ export async function fileRequest(root: string, action: string, payload: Payload
           isBinary = sample.subarray(0, bytesRead).includes(0);
         } finally { await fd.close(); }
       }
-      return { path: name, type, size: info.size, mtime: info.mtimeMs, mode: info.mode, isBinary };
+      return { path: name, absolutePath: path, type, size: info.size, mtime: info.mtimeMs, mode: info.mode, isBinary };
     }
     case 'read': {
       const buffer = await fileData(path);

@@ -68,9 +68,9 @@ function validate(group: string, data: unknown): [string, string | number | bool
   return [key, value as string | number | boolean];
 }
 
-function run(command: string, args: string[], timeout = 2500) {
+function run(command: string, args: string[], timeout = 2500, env = process.env) {
   return execute(command, args, {
-    encoding: 'utf8', env: { ...process.env, LC_ALL: 'C' }, timeout, maxBuffer: 128 * 1024,
+    encoding: 'utf8', env: { ...env, LC_ALL: 'C' }, timeout, maxBuffer: 128 * 1024,
   });
 }
 
@@ -153,13 +153,31 @@ function brightnessReading(value: number, device: string, method: string, max: n
   return { available: true, value, min: Math.max(1, Math.ceil(minimum * 100 / max)), device, method };
 }
 
-async function readScreenOff(): Promise<SettingReading> {
+function runNiri(socket: string, args: string[]) {
+  return run('niri', ['msg', ...args], 2500, { ...process.env, NIRI_SOCKET: socket });
+}
+
+async function findNiriSocket(): Promise<string | undefined> {
+  const inherited = process.env.NIRI_SOCKET;
+  const isLive = (socket: string) => runNiri(socket, ['version']).then(() => true, () => false);
+  if (inherited && await isLive(inherited)) return inherited;
+
+  // Pocket can start before graphical login or outlive a restarted compositor.
+  // Ask the user manager for the current address instead of caching a PID-based path.
   try {
-    await run('niri', ['msg', 'version']);
-    return { available: true };
+    const { stdout } = await run('busctl', ['--user', '--json=short', 'get-property',
+      'org.freedesktop.systemd1', '/org/freedesktop/systemd1', 'org.freedesktop.systemd1.Manager', 'Environment']);
+    const { data } = JSON.parse(stdout) as { data: string[] };
+    const socket = data.find(entry => entry.startsWith('NIRI_SOCKET='))?.slice('NIRI_SOCKET='.length);
+    if (socket && socket !== inherited && await isLive(socket)) return socket;
   } catch {
-    return unavailable('Screen off requires a running Niri desktop session');
+    // The user manager may not be available outside a systemd session.
   }
+}
+
+async function readScreenOff(): Promise<SettingReading> {
+  return await findNiriSocket() ? { available: true }
+    : unavailable('Screen off requires a running Niri desktop session');
 }
 
 export class LinuxComputerControl implements ComputerControlController {
@@ -245,11 +263,15 @@ export class LinuxComputerControl implements ComputerControlController {
 
   async screenOff(): Promise<Record<string, unknown>> {
     try {
-      await run('niri', ['msg', 'action', 'power-off-monitors']);
-      return { ok: true, demo: false };
+      const socket = await findNiriSocket();
+      if (socket) {
+        await runNiri(socket, ['action', 'power-off-monitors']);
+        return { ok: true, demo: false };
+      }
     } catch {
-      throw new PocketError('unsupported', 'Could not turn off the display; check the Niri desktop session');
+      // Do not retry a command that might already have reached the compositor.
     }
+    throw new PocketError('unsupported', 'Could not turn off the display; check the Niri desktop session');
   }
 
   async #setDisplay(value: number) {

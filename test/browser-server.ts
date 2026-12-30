@@ -22,10 +22,10 @@ const control = createServer((req, res) => {
   }
   if (req.url === '/picker-fixture') { mock.metadata('thread-1', { name: null, preview: '', updatedAt: 9999, recencyAt: 9999 }); mock.metadata('thread-2', { name: null, preview: 'Real unnamed conversation', updatedAt: 999, recencyAt: 10 }); res.end('ok'); return; }
   if (req.url === '/launch') { res.setHeader('Content-Type', 'text/html'); res.end('<!doctype html><a href="http://127.0.0.1:44318/">Open Pocket</a>'); return; }
-  if (req.url === '/timeout') { mock.turnMode('timeout'); res.end('ok'); return; }
+  if (req.url === '/timeout-unobserved') { mock.turnMode('timeout-unobserved'); res.end('ok'); return; }
   if (req.url === '/normal') { mock.turnMode('normal'); res.end('ok'); return; }
-  if (req.url === '/forget-items') { mock.entries([]); res.end('ok'); return; }
   if (req.url === '/counts') { res.end(JSON.stringify({ sends: mock.calls.filter(c => c.method === 'turn/start').length })); return; }
+  if (req.url === '/change-other') { mock.notice({ method: 'item/completed', params: { threadId: 'thread-2' } }); res.end('ok'); return; }
   if (req.url === '/code') {
     // Each test starts a fresh attempt window; production rate limits stay unchanged.
     access = new AccessControl(`${mock.directory}/access`);

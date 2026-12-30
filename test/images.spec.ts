@@ -1,5 +1,6 @@
 import { expect, test, type Page } from '@playwright/test';
 import sharp from 'sharp';
+import { mockOpenEventSource } from './open-event-source.js';
 
 const png1x1 = Buffer.from(
   'iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=',
@@ -33,11 +34,7 @@ async function installIsolatedRoutes(page: Page, options: { canAttachImages?: bo
     const id = new URL(route.request().url()).pathname.split('/')[3];
     return route.fulfill({ contentType: 'application/json', body: JSON.stringify(history(id, [entry(1, { type: 'agentMessage', text: 'Synthetic isolated history' })])) });
   });
-  await page.route('**/api/threads/*/events', route => route.fulfill({
-    status: 200,
-    contentType: 'text/event-stream',
-    body: 'event: ready\ndata: {}\n\n',
-  }));
+  await mockOpenEventSource(page);
   await page.route('**/api/submissions/*', route => route.fulfill({
     contentType: 'application/json',
     body: JSON.stringify(pendingSubmission ?? { error: 'not-found', message: 'not found' }),
